@@ -45,16 +45,39 @@ function readyDetail(recentCalls5h: number): string {
     : 'Nano Banana ready';
 }
 
-function resolveEffectiveStatus(
+export function resolveEffectiveStatus(
   status: NanoBananaStatus | null | undefined,
   nowMs: number,
+  depth = 0,
 ): NanoBananaStatus {
-  if (!status) {
+  if (!status || typeof status !== 'object' || depth >= 4) {
     return { state: 'ready', recentCalls5h: 0, detail: 'Nano Banana ready', etag: '' };
   }
+  const recentCalls5h =
+    Number.isFinite(status.recentCalls5h) && status.recentCalls5h > 0
+      ? Math.floor(status.recentCalls5h)
+      : 0;
   if (status.state === 'quota_reached') {
-    const resetMs = status.resetAt ? Date.parse(status.resetAt) : NaN;
-    if (!Number.isFinite(resetMs) || resetMs <= nowMs) {
+    let expired = false;
+    if (typeof status.resetAt === 'string' && status.resetAt) {
+      const resetMs = Date.parse(status.resetAt);
+      expired = !Number.isFinite(resetMs) || resetMs <= nowMs;
+    } else {
+      const eventMs = typeof status.lastEventAt === 'string' ? Date.parse(status.lastEventAt) : NaN;
+      expired = !Number.isFinite(eventMs) || nowMs - eventMs >= ERROR_TTL_MS;
+    }
+    if (expired) {
+      if (status.fallbackQuota && typeof status.fallbackQuota === 'object') {
+        return resolveEffectiveStatus(
+          {
+            ...status.fallbackQuota,
+            recentCalls5h,
+            etag: status.etag,
+          },
+          nowMs,
+          depth + 1,
+        );
+      }
       return {
         ...status,
         state: 'ready',
@@ -62,24 +85,40 @@ function resolveEffectiveStatus(
         httpStatus: undefined,
         errorCode: undefined,
         model: undefined,
-        detail: readyDetail(status.recentCalls5h),
+        fallbackQuota: undefined,
+        recentCalls5h,
+        detail: readyDetail(recentCalls5h),
       };
     }
   } else if (status.state === 'server_busy' || status.state === 'error' || status.state === 'blocked') {
-    const eventMs = status.lastEventAt ? Date.parse(status.lastEventAt) : NaN;
+    const eventMs = typeof status.lastEventAt === 'string' ? Date.parse(status.lastEventAt) : NaN;
     const ttlMs = status.state === 'server_busy' ? BUSY_TTL_MS : ERROR_TTL_MS;
     if (Number.isFinite(eventMs) && nowMs - eventMs >= ttlMs) {
+      if (status.fallbackQuota && typeof status.fallbackQuota === 'object') {
+        return resolveEffectiveStatus(
+          {
+            ...status.fallbackQuota,
+            recentCalls5h,
+            etag: status.etag,
+          },
+          nowMs,
+          depth + 1,
+        );
+      }
       return {
         ...status,
         state: 'ready',
+        resetAt: undefined,
         httpStatus: undefined,
         errorCode: undefined,
         model: undefined,
-        detail: readyDetail(status.recentCalls5h),
+        fallbackQuota: undefined,
+        recentCalls5h,
+        detail: readyDetail(recentCalls5h),
       };
     }
   }
-  return status;
+  return { ...status, recentCalls5h };
 }
 
 export interface AgeTickRoot {
@@ -130,11 +169,18 @@ export function renderNanoBananaFooter(
     pillClass = 'is-error';
     badgeLabel = 'Quota reached';
     pulseDot = true;
+    const baseTip = `${effective.quotaScope === 'baseline' ? 'Baseline quota reached' : 'Image quota exhausted'} (HTTP ${effective.httpStatus ?? 429})`;
     const countdown = formatCountdown(effective.resetAt, nowMs);
     if (countdown && effective.resetAt) {
       metaHtml = `<span class="nb-meta five-hour-timer" data-five-hour-reset="${escapeHtml(effective.resetAt)}" data-nb-reset="1" title="Resets in ${countdown}">${CLOCK_SVG}<span class="five-hour-timer-text">${countdown}</span></span>`;
       const localReset = new Date(effective.resetAt).toLocaleString();
-      tooltip = `${effective.quotaScope === 'baseline' ? 'Baseline quota reached' : 'Image quota exhausted'} (HTTP ${effective.httpStatus ?? 429}) · resets ${localReset}`;
+      tooltip = `${baseTip} · resets ${localReset}`;
+    } else {
+      const age = formatRelativeAge(effective.lastEventAt, nowMs);
+      if (age && effective.lastEventAt) {
+        metaHtml = `<span class="nb-meta" data-nb-age="${escapeHtml(effective.lastEventAt)}" data-nb-ttl="${ERROR_TTL_MS}">${escapeHtml(age)}</span>`;
+      }
+      tooltip = baseTip;
     }
   } else if (effective.state === 'server_busy') {
     avatarClass = 'is-busy';

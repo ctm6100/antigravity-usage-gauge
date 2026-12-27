@@ -958,6 +958,7 @@ async function pollContext() {
     if (contextChanged || nbChanged || nbVisChanged) {
       state.payload = {
         ...state.payload,
+        ...(nbChanged && fresh.now ? { now: fresh.now } : {}),
         ...(contextChanged ? { context: fresh.context ?? null } : {}),
         ...(nbChanged ? { nanoBanana: fresh.nanoBanana ?? null } : {}),
         ...(nbVisChanged ? { config: { ...state.payload.config, showNanoBanana: fresh.config.showNanoBanana } } : {}),

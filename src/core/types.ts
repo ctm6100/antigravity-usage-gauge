@@ -157,6 +157,17 @@ export type NanoBananaState =
   | 'error'
   | 'blocked';
 
+export interface NanoBananaQuotaFallback {
+  state: 'quota_reached';
+  resetAt?: string;
+  lastEventAt?: string;
+  quotaScope?: 'image_bucket' | 'baseline';
+  httpStatus?: number;
+  errorCode?: string;
+  detail?: string;
+  fallbackQuota?: NanoBananaQuotaFallback;
+}
+
 export interface NanoBananaStatus {
   state: NanoBananaState;
   model?: string;
@@ -166,6 +177,7 @@ export interface NanoBananaStatus {
   httpStatus?: number;
   errorCode?: string;
   detail?: string;
+  fallbackQuota?: NanoBananaQuotaFallback;
   recentCalls5h: number;
   etag: string;
 }

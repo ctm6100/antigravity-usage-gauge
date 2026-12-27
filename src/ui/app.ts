@@ -86,7 +86,7 @@ function syncHostTheme(ctx: ReturnType<App['getHostContext']>) {
 }
 
 const root = document.getElementById('app') as HTMLElement;
-const app = new App({ name: 'agy-usage-gauge', version: '0.4.2' });
+const app = new App({ name: 'agy-usage-gauge', version: '0.4.3' });
 
 function applyHostContext(ctx: ReturnType<App['getHostContext']>) {
   if (!ctx) return;
@@ -204,6 +204,7 @@ async function pollContextState() {
     if (contextChanged || nbChanged || nbVisChanged) {
       payload = {
         ...payload,
+        ...(nbChanged && sc.now ? { now: sc.now } : {}),
         ...(contextChanged ? { context: sc.context ?? null } : {}),
         ...(nbChanged ? { nanoBanana: sc.nanoBanana ?? null } : {}),
         ...(nbVisChanged ? { config: { ...payload.config, showNanoBanana: sc.config.showNanoBanana } } : {}),
