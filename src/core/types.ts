@@ -73,6 +73,8 @@ export interface DaySegment {
   isResetDay: boolean;
   isWorkDay: boolean;
   isHoliday: boolean;
+  /** Fraction of this calendar day belonging to the active 7-day cycle, in (0, 1]. */
+  dayFraction: number;
   /** Remaining work-day weight in [0, 1] for this day. */
   weight: number;
 }
@@ -85,10 +87,14 @@ export interface PoolTimeline {
   todayText: string;
   /** Chronological position on the working-day bar, from 0 to 100. */
   todayPositionPct: number;
+  /** Chronological position of the cycle start on the working-day bar, from 0 to 100. */
+  startPositionPct: number;
   resetPositionPct: number;
   cycleRange: string;
   activeDays: DaySegment[];
   segmentCount: number;
+  /** Total working-day units in the cycle (sum of activeDays dayFraction). */
+  totalWorkDayUnits: number;
   workDayUnitsLeft: number;
   expectedRemainingPct: number;
   expectedUsedPct: number;

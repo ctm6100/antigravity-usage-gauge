@@ -203,19 +203,15 @@ function renderPillBar(
     return `<div class="pill-bar-track">${fills}</div>`;
   }
 
-  const resetPosition = Math.max(
-    0,
-    Math.min(100, isUsed ? timeline.resetPositionPct : 100 - timeline.resetPositionPct),
-  );
-  const activeStart = isUsed ? 0 : resetPosition;
-  const activeEnd = isUsed ? resetPosition : 100;
-  const activeWidth = activeEnd - activeStart;
-  const quotaBoundary = Math.min(activeEnd, activeStart + (activeWidth * pct) / 100);
+  const startPosition = Math.max(0, Math.min(100, timeline.startPositionPct ?? 0));
+  const resetPosition = Math.max(startPosition, Math.min(100, timeline.resetPositionPct));
+  const activeWidth = resetPosition - startPosition;
+  const usedBoundary = Math.min(resetPosition, startPosition + (activeWidth * (100 - left)) / 100);
 
   const fills = isUsed
-    ? `<div class="pill-bar-fill ${colorClass}" style="clip-path: inset(0 ${100 - resetPosition}% 0 ${quotaBoundary}%);"></div>
-       <div class="pill-bar-fill used" style="clip-path: inset(0 ${100 - quotaBoundary}% 0 0);"></div>`
-    : `<div class="pill-bar-fill ${colorClass}" style="clip-path: inset(0 ${100 - quotaBoundary}% 0 ${resetPosition}% round 9999px);"></div>`;
+    ? `<div class="pill-bar-fill ${colorClass}" style="clip-path: inset(0 ${100 - resetPosition}% 0 ${usedBoundary}%);"></div>
+       <div class="pill-bar-fill used" style="clip-path: inset(0 ${100 - usedBoundary}% 0 ${startPosition}%);"></div>`
+    : `<div class="pill-bar-fill ${colorClass}" style="clip-path: inset(0 ${100 - resetPosition}% 0 ${usedBoundary}% round 9999px);"></div>`;
 
   return `
     <div class="pill-bar-track">
@@ -349,18 +345,20 @@ function renderPoolCard(
     const deltaClass = deltaRounded >= 0 ? 'positive' : 'negative';
 
     const todayPosition = Math.max(0, Math.min(100, timeline.todayPositionPct));
-    const resetPosition = Math.max(0, Math.min(100, timeline.resetPositionPct));
+    const startPosition = Math.max(0, Math.min(100, timeline.startPositionPct ?? 0));
+    const resetPosition = Math.max(startPosition, Math.min(100, timeline.resetPositionPct));
+    const activeWidth = resetPosition - startPosition;
     const usedFraction = (100 - weeklyLeft) / 100;
-    const usedBoundary = Math.min(resetPosition, resetPosition * usedFraction);
+    const usedBoundary = Math.min(resetPosition, startPosition + activeWidth * usedFraction);
     const dayCount = Math.max(1, timeline.activeDays.length);
     const todayIdx = timeline.activeDays.findIndex((d) => d.isToday);
     const paceBoundary =
       todayIdx >= 0
         ? ((todayIdx + 1) / dayCount) * 100
         : (timeline.activeDays.filter((d) => d.isPast).length / dayCount) * 100;
-    const pacePct = Math.min(resetPosition, Math.max(0, paceBoundary));
+    const pacePct = Math.min(resetPosition, Math.max(startPosition, paceBoundary));
 
-    const reserveBoundary = Math.max(0, resetPosition * ((100 - reservePct) / 100));
+    const reserveBoundary = Math.max(startPosition, startPosition + activeWidth * ((100 - reservePct) / 100));
     const usableEnd = Math.max(usedBoundary, reserveBoundary);
     const weeklyReserveHtml = reservePct > 0
       ? `<div class="week-bar-reserve${usedBoundary > reserveBoundary ? ' is-breached' : ''}" style="clip-path: inset(0 ${100 - resetPosition}% 0 ${reserveBoundary}%);" title="Weekly usage reserve: ${reservePct}%"></div>`
@@ -369,11 +367,11 @@ function renderPoolCard(
       ? `<div class="reserve-tick" style="left: ${reserveBoundary}%;" title="Weekly reserve (${reservePct}%)"></div>`
       : '';
 
-    // Strictly clip weekly bar fill inside active window before reset marker
+    // Strictly clip weekly bar fill inside active window [startPosition, resetPosition]
     const weeklyBarsHtml = isUsed
       ? `
         <div class="week-bar-fill ${weeklyColorClass}" style="clip-path: inset(0 ${100 - usableEnd}% 0 ${usedBoundary}%);"></div>
-        <div class="week-bar-fill used" style="clip-path: inset(0 ${100 - usedBoundary}% 0 0);"></div>
+        <div class="week-bar-fill used" style="clip-path: inset(0 ${100 - usedBoundary}% 0 ${startPosition}%);"></div>
         ${weeklyReserveHtml}
       `
       : `

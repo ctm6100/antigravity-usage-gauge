@@ -74,25 +74,44 @@ export function computePoolTimeline(
     fiveHourResetText = `${pad2(fhDate.getHours())}:${pad2(fhDate.getMinutes())}`;
   }
 
+  const resetSeconds =
+    resetDate.getHours() * 3600 +
+    resetDate.getMinutes() * 60 +
+    resetDate.getSeconds() +
+    resetDate.getMilliseconds() / 1000;
+  const isCleanMidnightCut = resetSeconds === 0;
+  const resetDayFraction = resetSeconds / 86_400;
+
   const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
   const resetMidnight = new Date(resetDate.getFullYear(), resetDate.getMonth(), resetDate.getDate());
   const resetDayOffset = Math.round((resetMidnight.getTime() - todayMidnight.getTime()) / 86_400_000);
 
-  const cycleStartOffset = Math.min(0, resetDayOffset - 6);
-  const cycleStartDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + cycleStartOffset);
-  const cycleRange = `${formatShortDate(cycleStartDate)} - ${formatShortDate(resetDate)}`;
+  const cycleStartDayOffset = resetDayOffset - 7;
+  const cycleEndDayOffset = isCleanMidnightCut ? resetDayOffset - 1 : resetDayOffset;
+  const cycleStartTime = new Date(
+    resetDate.getFullYear(),
+    resetDate.getMonth(),
+    resetDate.getDate() - 7,
+    resetDate.getHours(),
+    resetDate.getMinutes(),
+    resetDate.getSeconds(),
+    resetDate.getMilliseconds(),
+  );
+  const cycleRange = `${formatShortDate(cycleStartTime)} - ${formatShortDate(resetDate)}`;
 
   const workDaySet = new Set(config.workDays);
   const holidaySet = new Set(config.holidays);
 
   const activeDays: DaySegment[] = [];
-  for (let offset = cycleStartOffset; offset <= resetDayOffset; offset++) {
+  for (let offset = cycleStartDayOffset; offset <= cycleEndDayOffset; offset++) {
     const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
     const dateStr = formatLocalDate(d);
     const dow = d.getDay();
     const isPast = offset < 0;
     const isToday = offset === 0;
-    const isResetDay = offset === resetDayOffset;
+    const isCycleStartDay = !isCleanMidnightCut && offset === cycleStartDayOffset;
+    const isResetDay = !isCleanMidnightCut && offset === resetDayOffset;
+    const dayFraction = isCycleStartDay ? 1 - resetDayFraction : isResetDay ? resetDayFraction : 1;
     const isHoliday = holidaySet.has(dateStr);
     const isWorkDay = workDaySet.has(dow) && !isHoliday;
 
@@ -104,14 +123,17 @@ export function computePoolTimeline(
     if (!isPast) {
       if (isToday && config.prorateToday) {
         const currentHour = now.getHours() + now.getMinutes() / 60;
+        const resetHour = resetSeconds / 3600;
+        const activeStartHour = isCycleStartDay ? Math.max(config.workStartHour, resetHour) : config.workStartHour;
+        const activeEndHour = isResetDay ? Math.min(config.workEndHour, resetHour) : config.workEndHour;
         const span = Math.max(1, config.workEndHour - config.workStartHour);
         const remainingHours = Math.max(
           0,
-          Math.min(span, config.workEndHour - Math.max(currentHour, config.workStartHour)),
+          Math.min(span, activeEndHour - Math.max(currentHour, activeStartHour)),
         );
-        weight = remainingHours / span;
+        weight = Math.min(dayFraction, remainingHours / span);
       } else {
-        weight = 1;
+        weight = dayFraction;
       }
     }
 
@@ -125,6 +147,7 @@ export function computePoolTimeline(
       isResetDay,
       isWorkDay,
       isHoliday,
+      dayFraction,
       weight,
     });
   }
@@ -139,8 +162,9 @@ export function computePoolTimeline(
     const fraction = included ? seconds / 86_400 : 0;
     return ((before + fraction) / activeDays.length) * 100;
   };
+  const totalWorkDayUnits = activeDays.reduce((sum, seg) => sum + seg.dayFraction, 0);
   const workDayUnitsLeft = activeDays.reduce((sum, seg) => sum + seg.weight, 0);
-  const expectedRemainingPct = (workDayUnitsLeft / segmentCount) * 100;
+  const expectedRemainingPct = totalWorkDayUnits > 0 ? (workDayUnitsLeft / totalWorkDayUnits) * 100 : 0;
   const expectedUsedPct = 100 - expectedRemainingPct;
 
   const usableLeft = Math.max(0, pool.weeklyLeft - config.reservePct);
@@ -157,10 +181,12 @@ export function computePoolTimeline(
     resetText,
     todayText: `${pad2(now.getHours())}:${pad2(now.getMinutes())}`,
     todayPositionPct: positionFor(now),
+    startPositionPct: positionFor(cycleStartTime),
     resetPositionPct: positionFor(resetDate),
     cycleRange,
     activeDays,
     segmentCount,
+    totalWorkDayUnits,
     workDayUnitsLeft,
     expectedRemainingPct,
     expectedUsedPct,
