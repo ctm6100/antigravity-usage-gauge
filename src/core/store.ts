@@ -74,9 +74,14 @@ function applyBucketUpdate(
   if ((pool.bucketCapturedAt?.[window] ?? '') > capturedAt) return undefined;
   pool[remaining] = value;
   const resetAt = isoTimestamp(patch[reset]);
-  if (reset === 'resetAt') pool.resetAt = resetAt ?? null;
-  else if (resetAt) pool.fiveHourResetAt = resetAt;
-  else delete pool.fiveHourResetAt;
+  if (reset === 'resetAt') {
+    if (resetAt) pool.resetAt = resetAt;
+    else if (value >= 100 || !pool.resetAt || Date.parse(pool.resetAt) <= now.getTime()) pool.resetAt = null;
+  } else if (resetAt) {
+    pool.fiveHourResetAt = resetAt;
+  } else if (value >= 100 || !pool.fiveHourResetAt || Date.parse(pool.fiveHourResetAt) <= now.getTime()) {
+    delete pool.fiveHourResetAt;
+  }
   (pool.bucketCapturedAt ??= {})[window] = capturedAt;
   if (capturedAt > pool.capturedAt) pool.capturedAt = capturedAt;
   if (patch.name) pool.name = patch.name;

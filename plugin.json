@@ -1,7 +1,7 @@
 {
   "name": "agy-usage-gauge",
   "displayName": "Usage Gauge",
-  "version": "1.0.0",
+  "version": "0.4.3",
   "description": "Track Gemini and Claude & GPT quota pacing and 5-hour limits.",
   "logo": "assets/logo.png",
   "suggestedPrompts": [

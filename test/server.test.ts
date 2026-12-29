@@ -341,6 +341,10 @@ describe('agy-usage-gauge MCP server', () => {
       clientInfo: { name: 'test-client', version: '1.0.0' },
     });
     assert.ok(initRes.result, 'initialize should return result');
+    const pkgVersion = (JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')) as { version: string }).version;
+    const pluginVersion = (JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'plugin.json'), 'utf8')) as { version: string }).version;
+    assert.equal(pluginVersion, pkgVersion);
+    assert.equal((initRes.result?.serverInfo as { version?: string } | undefined)?.version, pkgVersion);
     client.notify('notifications/initialized');
 
     const listRes = await client.request('tools/list');

@@ -66,6 +66,22 @@ test('queries without a shell and only retries an explicitly unsupported subcomm
     assert.equal(await fetchCliQuotaSummary({ env: { ...env, PATH: '.:' } }), null);
   });
 
+test('parses enabled CLI bucket with omitted remaining_fraction and future reset_time as 0%', () => {
+  const futureReset = '2026-12-10T14:00:00.000Z';
+  const response = usageResponse(
+    { id: 'gemini-5h', reset_time: futureReset },
+    { id: '3p-5h', reset_time: futureReset, disabled: true },
+    { id: '3p-weekly' },
+  );
+  assert.deepEqual(parseCliQuotaResponse(response, now), {
+    gemini: {
+      capturedAt: now.toISOString(),
+      fiveHourLeft: 0,
+      fiveHourResetAt: futureReset,
+    },
+  });
+});
+
 test('bounds a hung command and shares one timeout between primary and legacy invocations',
   { skip: process.platform === 'win32' }, async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-adapter-timeout-'));

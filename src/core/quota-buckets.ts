@@ -73,8 +73,8 @@ export function parseQuotaGroups(
       const resetAt = isoTimestamp(isCli ? bucket.reset_time : bucket.resetTime);
       if (resetAt && Date.parse(resetAt) <= now.getTime()) continue;
       const rawFraction = isCli ? bucket.remaining_fraction : bucket.remainingFraction;
-      // The language server uses protobuf defaults and also reports disabled buckets as exhausted.
-      const fraction = !isCli && (isDisabled(bucket) || (rawFraction == null && resetAt)) ? 0 :
+      // Protobuf omits zero remaining_fraction/remainingFraction; LS also reports disabled buckets as exhausted.
+      const fraction = (rawFraction == null && resetAt) || (!isCli && isDisabled(bucket)) ? 0 :
         !isCli && typeof rawFraction === 'string' && rawFraction.trim() ? Number(rawFraction) : rawFraction;
       if (typeof fraction !== 'number' || !Number.isFinite(fraction)) continue;
       if (isCli && (fraction < 0 || fraction > 1)) continue;

@@ -309,8 +309,8 @@ function renderPoolCard(
   const weeklyCritical = hasWeeklyPct && weeklyLeft < 10;
   const fiveHourLeft = Math.max(0, Math.min(100, Math.round(pool.fiveHourLeft ?? 0)));
   const fiveHourPct = isUsed ? 100 - fiveHourLeft : fiveHourLeft;
-  const fiveHourExhausted = (hasWeeklyPct && weeklyLeft === 0) || pool.fiveHourLeft === 0;
-  const fiveHourCritical = !fiveHourExhausted && pool.fiveHourLeft !== null && fiveHourLeft < 10;
+  const weeklyExhausted = hasWeeklyPct && pool.weeklyLeft === 0;
+  const fiveHourCritical = !weeklyExhausted && pool.fiveHourLeft !== null && fiveHourLeft < 10;
 
   const fiveHourColorClass = fiveHourCritical ? `${id} is-critical` : id;
   const reservePct = Math.max(0, Math.min(50, payload.config?.reservePct ?? 0));
@@ -464,7 +464,7 @@ function renderPoolCard(
               ${
                 pool.fiveHourLeft === null
                   ? `<span class="five-hour-pct">Unavailable</span><span class="five-hour-timer is-empty">${CLOCK_SVG}<span>—</span></span>`
-                  : fiveHourExhausted
+                  : weeklyExhausted
                     ? `<div class="five-hour-track is-exhausted"></div>
                        <span class="five-hour-pct is-muted">—</span>
                        <span class="five-hour-timer is-empty">${CLOCK_SVG}<span>—</span></span>`

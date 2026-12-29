@@ -105,4 +105,25 @@ describe('UsageStore', () => {
     const leftoverTmp = fs.readdirSync(tmpDir).filter((name) => name.endsWith('.tmp'));
     assert.deepEqual(leftoverTmp, []);
   });
+
+  it('preserves future fiveHourResetAt when partial update omits reset timestamp', () => {
+    const t0 = new Date('2026-12-29T10:00:00.000Z');
+    const resetAt = '2026-12-29T14:00:00.000Z';
+    store.updatePools({ gemini: { fiveHourLeft: 5, fiveHourResetAt: resetAt } }, t0);
+
+    const t1 = new Date('2026-12-29T10:05:00.000Z');
+    store.updatePools({ gemini: { fiveHourLeft: 0 } }, t1);
+    assert.equal(store.getState().pools.gemini.fiveHourLeft, 0);
+    assert.equal(store.getState().pools.gemini.fiveHourResetAt, resetAt);
+
+    const t2 = new Date('2026-12-29T10:10:00.000Z');
+    store.updatePools({ gemini: { fiveHourLeft: 100 } }, t2);
+    assert.equal(store.getState().pools.gemini.fiveHourLeft, 100);
+    assert.equal(store.getState().pools.gemini.fiveHourResetAt, undefined);
+
+    store.updatePools({ gemini: { fiveHourLeft: 10, fiveHourResetAt: resetAt } }, t2);
+    const tAfter = new Date('2026-12-29T14:05:00.000Z');
+    store.updatePools({ gemini: { fiveHourLeft: 20 } }, tAfter);
+    assert.equal(store.getState().pools.gemini.fiveHourResetAt, undefined);
+  });
 });

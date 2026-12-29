@@ -360,4 +360,41 @@ describe('computePoolTimeline', () => {
     const usedHtml = renderPoolCard('gemini', { ...fullPool, fiveHourLeft: 95 }, null, 'remaining', status);
     assert.ok(usedHtml.includes(`data-five-hour-reset="${futureReset}"`));
   });
+
+  it('keeps the 5h countdown timer visible when 5h quota reaches 100% used (0% left)', () => {
+    const now = new Date();
+    const futureReset = new Date(now.getTime() + 2 * 3_600_000 + 15 * 60_000).toISOString();
+    const fiveHourHitPool = {
+      id: 'gemini' as const,
+      name: 'Gemini',
+      weeklyLeft: 65,
+      resetAt: new Date(now.getTime() + 5 * 86_400_000).toISOString(),
+      fiveHourLeft: 0,
+      fiveHourResetAt: futureReset,
+      capturedAt: now.toISOString(),
+    };
+    const status = {
+      now: now.toISOString(),
+      source: 'live' as const,
+      poolSources: { gemini: 'live' as const, claude: 'live' as const },
+    };
+
+    const usedHtml = renderPoolCard('gemini', fiveHourHitPool, null, 'used', status);
+    assert.ok(usedHtml.includes('five-hour-pct is-critical"'));
+    assert.ok(usedHtml.includes('>100%'));
+    assert.ok(usedHtml.includes(`data-five-hour-reset="${futureReset}"`));
+    assert.ok(!usedHtml.includes('five-hour-timer is-empty'));
+    assert.ok(!usedHtml.includes('five-hour-track is-exhausted'));
+
+    const remainingHtml = renderPoolCard('gemini', fiveHourHitPool, null, 'remaining', status);
+    assert.ok(remainingHtml.includes('five-hour-pct is-critical"'));
+    assert.ok(remainingHtml.includes('>0%'));
+    assert.ok(remainingHtml.includes(`data-five-hour-reset="${futureReset}"`));
+    assert.ok(!remainingHtml.includes('five-hour-timer is-empty'));
+
+    const weeklyExhaustedHtml = renderPoolCard('gemini', { ...fiveHourHitPool, weeklyLeft: 0 }, null, 'used', status);
+    assert.ok(weeklyExhaustedHtml.includes('five-hour-track is-exhausted'));
+    assert.ok(weeklyExhaustedHtml.includes('five-hour-timer is-empty'));
+    assert.ok(!weeklyExhaustedHtml.includes('data-five-hour-reset='));
+  });
 });

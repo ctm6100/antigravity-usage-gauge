@@ -27,6 +27,19 @@ function resolveAppHtmlPath(): string {
   return path.resolve(__dirname, '../../app.html');
 }
 
+function resolveServerVersion(): string {
+  try {
+    const pkgPath = path.resolve(__dirname, '../../../package.json');
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    // fall back below
+  }
+  return '0.4.3';
+}
+
 async function main(): Promise<void> {
   const source = resolveQuotaSource();
   const dataDir = resolveDataDir(process.argv.slice(2));
@@ -43,7 +56,7 @@ async function main(): Promise<void> {
 
   const server = new McpServer({
     name: 'agy-usage-gauge',
-    version: '1.0.0',
+    version: resolveServerVersion(),
   });
 
   registerAppResource(
