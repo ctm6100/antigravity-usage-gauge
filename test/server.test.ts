@@ -228,7 +228,7 @@ describe('agy-usage-gauge MCP server', () => {
       assert.ok(content.innerHTML.includes('Claude & GPT'));
       overlay.update({ ...payload, source: 'partial', freshBuckets: { gemini: ['weekly'] } });
       assert.match(content.innerHTML, /52% · Cached/);
-      assert.ok(content.innerHTML.includes('<span class="tl-dot today"></span>Now</span>'));
+      assert.ok(content.innerHTML.includes('<span class="tl-pill today">Now</span>'));
       assert.ok(content.innerHTML.includes('title="Now 12:00"'));
       const before = content.innerHTML.match(/class="time-tick today" style="left: ([\d.]+)%/);
       clock += 60_000;

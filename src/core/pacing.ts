@@ -126,12 +126,19 @@ export function computePoolTimeline(
         const resetHour = resetSeconds / 3600;
         const activeStartHour = isCycleStartDay ? Math.max(config.workStartHour, resetHour) : config.workStartHour;
         const activeEndHour = isResetDay ? Math.min(config.workEndHour, resetHour) : config.workEndHour;
-        const span = Math.max(1, config.workEndHour - config.workStartHour);
-        const remainingHours = Math.max(
-          0,
-          Math.min(span, activeEndHour - Math.max(currentHour, activeStartHour)),
-        );
-        weight = Math.min(dayFraction, remainingHours / span);
+        const activeSpan = Math.max(0, activeEndHour - activeStartHour);
+        let remainingFraction = 0;
+        if (activeSpan > 0) {
+          remainingFraction = Math.max(
+            0,
+            Math.min(1, (activeEndHour - Math.max(currentHour, activeStartHour)) / activeSpan),
+          );
+        } else if (isResetDay && resetHour > 0) {
+          remainingFraction = Math.max(0, Math.min(1, (resetHour - currentHour) / resetHour));
+        } else if (isCycleStartDay && resetHour < 24) {
+          remainingFraction = Math.max(0, Math.min(1, (24 - Math.max(currentHour, resetHour)) / (24 - resetHour)));
+        }
+        weight = dayFraction * remainingFraction;
       } else {
         weight = dayFraction;
       }
@@ -162,12 +169,29 @@ export function computePoolTimeline(
     const fraction = included ? seconds / 86_400 : 0;
     return ((before + fraction) / activeDays.length) * 100;
   };
+  const reservePct = Math.max(0, Math.min(50, config.reservePct ?? 0));
+  const workPool = Math.max(0, 100 - reservePct);
+  const actualUsed = Math.max(0, Math.min(100, 100 - pool.weeklyLeft));
+
   const totalWorkDayUnits = activeDays.reduce((sum, seg) => sum + seg.dayFraction, 0);
   const workDayUnitsLeft = activeDays.reduce((sum, seg) => sum + seg.weight, 0);
-  const expectedRemainingPct = totalWorkDayUnits > 0 ? (workDayUnitsLeft / totalWorkDayUnits) * 100 : 0;
-  const expectedUsedPct = 100 - expectedRemainingPct;
+  const elapsedUnitsThroughToday = activeDays.reduce(
+    (sum, seg) => sum + (seg.isPast || seg.isToday ? seg.dayFraction : 0),
+    0,
+  );
+  const plannedThroughToday =
+    totalWorkDayUnits > 0 ? workPool * (elapsedUnitsThroughToday / totalWorkDayUnits) : workPool;
+  const overspend = Math.max(0, actualUsed - plannedThroughToday);
+  const reserveUsedPct = Math.min(reservePct, overspend);
+  const reserveRemainingPct = Math.max(0, reservePct - reserveUsedPct);
+  const workPoolUsedPct = Math.min(workPool, Math.max(0, actualUsed - reserveUsedPct));
+  const futureDebtPct = Math.max(0, overspend - reservePct);
+  const todayDeltaPct = plannedThroughToday - actualUsed;
 
-  const usableLeft = Math.max(0, pool.weeklyLeft - config.reservePct);
+  const expectedRemainingPct = totalWorkDayUnits > 0 ? (workDayUnitsLeft / totalWorkDayUnits) * workPool : 0;
+  const expectedUsedPct = workPool - expectedRemainingPct;
+
+  const usableLeft = Math.max(0, workPool - workPoolUsedPct);
   const safePerWorkDay = workDayUnitsLeft > 0 ? usableLeft / workDayUnitsLeft : usableLeft;
   const delta = usableLeft - expectedRemainingPct;
 
@@ -195,6 +219,12 @@ export function computePoolTimeline(
     safePerWorkDay,
     todayBudget,
     fiveHourResetText,
+    reservePct,
+    reserveRemainingPct,
+    reserveUsedPct,
+    workPoolUsedPct,
+    futureDebtPct,
+    todayDeltaPct,
   };
 }
 

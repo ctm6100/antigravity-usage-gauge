@@ -215,7 +215,8 @@ describe('computePoolTimeline', () => {
     assert.match(remaining, new RegExp(`class="time-tick reset" style="left: ${timeline.resetPositionPct}%;"`));
     assert.match(used, new RegExp(`class="time-tick reset" style="left: ${timeline.resetPositionPct}%;"`));
     assert.ok(remaining.indexOf('today-badge') > remaining.indexOf('week-bar-wrap'));
-    assert.ok(remaining.includes('<span class="tl-dot today"></span>Now</span>'));
+    assert.ok(remaining.includes('<span class="tl-pill today">Now</span>'));
+    assert.ok(!remaining.includes('tl-dot today'));
     assert.ok(remaining.includes('Reset Fri 16:00'));
   });
 
@@ -238,8 +239,10 @@ describe('computePoolTimeline', () => {
     };
     for (const left of [0, 50, 100]) {
       const current = { ...pool, weeklyLeft: left };
-      const remaining = clip(renderPoolCard('claude', current, timeline, 'remaining', { now: now.toISOString() }));
-      const usedHtml = renderPoolCard('claude', current, timeline, 'used', { now: now.toISOString() });
+      const currentTimeline = computePoolTimeline(current, { ...DEFAULT_CONFIG, workDays: [0, 1, 2, 3, 4, 5, 6] }, now);
+      assert.ok(currentTimeline);
+      const remaining = clip(renderPoolCard('claude', current, currentTimeline, 'remaining', { now: now.toISOString() }));
+      const usedHtml = renderPoolCard('claude', current, currentTimeline, 'used', { now: now.toISOString() });
       const used = clip(usedHtml);
       const usedBar = usedClip(usedHtml);
       const expectedLeft = timeline.startPositionPct + activeWidth * (100 - left) / 100;
@@ -306,7 +309,9 @@ describe('computePoolTimeline', () => {
     const timeline = computePoolTimeline(pool, { ...DEFAULT_CONFIG, reservePct: 20, fiveHourReservePct: 15 }, now);
     assert.ok(timeline);
 
-    const htmlZero = renderPoolCard('gemini', pool, timeline, 'remaining', {
+    const timelineZero = computePoolTimeline(pool, { ...DEFAULT_CONFIG, reservePct: 0, fiveHourReservePct: 0 }, now);
+    assert.ok(timelineZero);
+    const htmlZero = renderPoolCard('gemini', pool, timelineZero, 'remaining', {
       now: now.toISOString(),
       source: 'live',
       poolSources: { gemini: 'live', claude: 'live' },
@@ -326,6 +331,14 @@ describe('computePoolTimeline', () => {
     assert.ok(htmlReserved.includes('reserve-tick'));
     assert.ok(htmlReserved.includes('five-hour-reserve'));
     assert.ok(htmlReserved.includes('five-hour-reserve-tick'));
+    assert.ok(htmlReserved.includes('class="tl-pill reserve"'));
+    assert.ok(htmlReserved.includes('>20/20%</span>'));
+    assert.ok(!htmlReserved.includes('tl-dot reserve'));
+    assert.ok(htmlReserved.includes('week-day-label is-reserve'));
+    assert.ok(htmlReserved.includes('>Res</span>'));
+    const resShare = Math.min(28, Math.max(16, 20 * 0.9));
+    assert.ok(htmlReserved.includes(`class="week-bar-dividers" style="width: ${100 - resShare}%;"`));
+    assert.ok(htmlReserved.includes(`class="reserve-tick" style="left: ${100 - resShare}%;"`));
   });
 
   it('places pace-tick at the end of today (between Mon and Tue on Monday)', () => {
@@ -501,5 +514,137 @@ describe('computePoolTimeline', () => {
     assert.equal(weekdays.totalWorkDayUnits, 5);
     assert.equal(weekdays.startPositionPct, 0);
     assert.equal(weekdays.resetPositionPct, 100);
+  });
+
+  it('uses stateless reserve buffer math: overspend drains reserve first and underspend refills it', () => {
+    const resetAt = new Date(2026, 11, 27, 14, 22, 0); // Sun Dec 27 14:22
+    const resetFrac = (14 * 3600 + 22 * 60) / 86_400;
+    const startFrac = 1 - resetFrac;
+    const reserveCfg = { ...DEFAULT_CONFIG, workDays: [0, 1, 2, 3, 4, 5, 6], reservePct: 10 };
+    const workPool = 90;
+    const plannedThroughMon = workPool * ((startFrac + 1) / 7);
+    const plannedThroughTue = workPool * ((startFrac + 2) / 7);
+    const monNow = new Date(2026, 11, 21, 12, 0, 0);
+    const tueNow = new Date(2026, 11, 22, 12, 0, 0);
+    const makePool = (weeklyLeft: number, now: Date) => ({
+      id: 'gemini' as const,
+      name: 'Gemini',
+      weeklyLeft,
+      resetAt: resetAt.toISOString(),
+      fiveHourLeft: 90,
+      capturedAt: now.toISOString(),
+    });
+
+    // Fresh 100% pool with 10% reserve: buffer full, delta is positive (unused Sun #1), never negative (-10)
+    const fresh = computePoolTimeline(makePool(100, monNow), reserveCfg, monNow);
+    assert.ok(fresh);
+    assert.equal(fresh.reserveRemainingPct, 10);
+    assert.equal(fresh.reserveUsedPct, 0);
+    assert.equal(fresh.workPoolUsedPct, 0);
+    assert.equal(fresh.usableLeft, 90);
+    const plannedSun1 = workPool * (startFrac / 7);
+    assert.ok(Math.abs(fresh.delta - plannedSun1) < 1e-8);
+    assert.ok(Math.abs(fresh.todayDeltaPct - plannedThroughMon) < 1e-8);
+    const freshHtml = renderPoolCard('gemini', makePool(100, monNow), fresh, 'used', {
+      now: monNow.toISOString(),
+      config: { reservePct: 10 },
+    });
+    assert.ok(freshHtml.includes('>10/10%</span>'));
+    assert.ok(freshHtml.includes('today-badge positive'));
+    assert.ok(!freshHtml.includes('tl-dot today'));
+
+    // Overspend by +6% over Mon goal -> drains reserve to 4/10%, future days intact
+    const over = computePoolTimeline(makePool(100 - (plannedThroughMon + 6), monNow), reserveCfg, monNow);
+    assert.ok(over);
+    assert.ok(Math.abs(over.reserveUsedPct - 6) < 1e-8);
+    assert.ok(Math.abs(over.reserveRemainingPct - 4) < 1e-8);
+    assert.equal(over.futureDebtPct, 0);
+    assert.ok(Math.abs(over.workPoolUsedPct - plannedThroughMon) < 1e-8);
+    assert.ok(Math.abs(over.todayDeltaPct - (-6)) < 1e-8);
+    const overHtml = renderPoolCard('gemini', makePool(100 - (plannedThroughMon + 6), monNow), over, 'used', {
+      now: monNow.toISOString(),
+      config: { reservePct: 10 },
+    });
+    assert.ok(overHtml.includes('tl-pill reserve is-breached'));
+    assert.ok(overHtml.includes('>4/10%</span>'));
+    assert.ok(overHtml.includes('today-badge negative'));
+    assert.ok(overHtml.includes('Today -6%'));
+
+    // Next day (Tue) underspend -> total used only +2% above Tue cumulative plan refills reserve to 8/10%
+    const refill = computePoolTimeline(makePool(100 - (plannedThroughTue + 2), tueNow), reserveCfg, tueNow);
+    assert.ok(refill);
+    assert.ok(Math.abs(refill.reserveUsedPct - 2) < 1e-8);
+    assert.ok(Math.abs(refill.reserveRemainingPct - 8) < 1e-8);
+    assert.equal(refill.futureDebtPct, 0);
+    const refillHtml = renderPoolCard('gemini', makePool(100 - (plannedThroughTue + 2), tueNow), refill, 'used', {
+      now: tueNow.toISOString(),
+      config: { reservePct: 10 },
+    });
+    assert.ok(refillHtml.includes('>8/10%</span>'));
+
+    // Overspend past entire 10% reserve (+14% over Mon goal -> 10% reserve + 4% future debt)
+    const empty = computePoolTimeline(makePool(100 - (plannedThroughMon + 14), monNow), reserveCfg, monNow);
+    assert.ok(empty);
+    assert.equal(empty.reserveRemainingPct, 0);
+    assert.equal(empty.reserveUsedPct, 10);
+    assert.ok(Math.abs(empty.futureDebtPct - 4) < 1e-8);
+    assert.ok(Math.abs(empty.workPoolUsedPct - (plannedThroughMon + 4)) < 1e-8);
+    const emptyHtml = renderPoolCard('gemini', makePool(100 - (plannedThroughMon + 14), monNow), empty, 'used', {
+      now: monNow.toISOString(),
+      config: { reservePct: 10 },
+    });
+    assert.ok(emptyHtml.includes('tl-pill reserve is-empty'));
+    assert.ok(emptyHtml.includes('>0/10%</span>'));
+    assert.ok(emptyHtml.includes('today-badge danger'));
+    assert.ok(emptyHtml.includes('Today -14%'));
+    assert.ok(emptyHtml.includes('class="tl-top-now-lane" style="right: max(16%, 56px);"'));
+  });
+
+  it('prorates split start and reset days proportionally across the clipped work window', () => {
+    const resetAt = new Date(2026, 11, 27, 6, 0, 0); // Sun Dec 27 06:00 -> start day fraction = 0.75
+    const cfg = { ...DEFAULT_CONFIG, workDays: [0, 1, 2, 3, 4, 5, 6], workStartHour: 9, workEndHour: 18, prorateToday: true };
+    const make = (now: Date, reset = resetAt) =>
+      computePoolTimeline({
+        id: 'gemini',
+        name: 'Gemini',
+        weeklyLeft: 100,
+        resetAt: reset.toISOString(),
+        fiveHourLeft: 100,
+        capturedAt: now.toISOString(),
+      }, cfg, now);
+
+    const w0900 = make(new Date(2026, 11, 20, 9, 0))?.activeDays[0].weight;
+    const w1115 = make(new Date(2026, 11, 20, 11, 15))?.activeDays[0].weight;
+    const w1330 = make(new Date(2026, 11, 20, 13, 30))?.activeDays[0].weight;
+    const w1800 = make(new Date(2026, 11, 20, 18, 0))?.activeDays[0].weight;
+    assert.ok(w0900 !== undefined && Math.abs(w0900 - 0.75) < 1e-8);
+    assert.ok(w1115 !== undefined && Math.abs(w1115 - 0.5625) < 1e-8);
+    assert.ok(w1330 !== undefined && Math.abs(w1330 - 0.375) < 1e-8);
+    assert.ok(w1800 !== undefined && Math.abs(w1800 - 0) < 1e-8);
+
+    const reset1400 = new Date(2026, 11, 27, 14, 0, 0); // active work window 09:00..14:00 (5h), dayFraction = 14/24
+    const wResetMid = make(new Date(2026, 11, 27, 11, 30), reset1400)?.activeDays.at(-1)?.weight;
+    assert.ok(wResetMid !== undefined && Math.abs(wResetMid - (14 / 24) * 0.5) < 1e-8);
+  });
+
+  it('renders reserve badge in fallback row when weekly resetAt is unavailable', () => {
+    const now = new Date(2026, 11, 21, 19, 56);
+    const pool = {
+      id: 'claude' as const,
+      name: 'Claude & GPT',
+      weeklyLeft: 100,
+      resetAt: null,
+      fiveHourLeft: 100,
+      capturedAt: now.toISOString(),
+    };
+    const html = renderPoolCard('claude', pool, null, 'remaining', {
+      now: now.toISOString(),
+      source: 'live',
+      poolSources: { gemini: 'live', claude: 'live' },
+      config: { reservePct: 10 },
+    });
+    assert.ok(html.includes('class="reserve-badge"'));
+    assert.ok(html.includes('>10/10%</span>'));
+    assert.ok(html.includes('Full'));
   });
 });

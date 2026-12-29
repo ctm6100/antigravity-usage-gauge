@@ -103,6 +103,18 @@ export interface PoolTimeline {
   safePerWorkDay: number;
   todayBudget: number;
   fiveHourResetText: string;
+  /** Configured weekly reserve percentage (0..50). */
+  reservePct: number;
+  /** Remaining reserve buffer (0..reservePct). */
+  reserveRemainingPct: number;
+  /** Portion of reserve buffer currently borrowed (0..reservePct). */
+  reserveUsedPct: number;
+  /** Portion of the (100 - reservePct) workday pool used so far. */
+  workPoolUsedPct: number;
+  /** Overspend beyond today's cumulative planned budget plus the entire reserve buffer. */
+  futureDebtPct: number;
+  /** Remaining planned budget through end of today before touching reserve; negative when overspent. */
+  todayDeltaPct: number;
 }
 
 export interface HistoryEntry {

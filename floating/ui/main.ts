@@ -276,6 +276,10 @@ function tickFiveHourTimers() {
   }
 }
 
+function formatReservePct(n: number): string {
+  return Number(n.toFixed(1)).toString();
+}
+
 function renderFiveHourTimer(resetAt: string | undefined): string {
   const countdown = formatFiveHourCountdown(resetAt);
   if (!countdown || !resetAt) {
@@ -340,98 +344,147 @@ function renderPoolCard(
 
   let weeklySectionHtml: string;
   if (hasTimeline && timeline) {
-    const deltaRounded = Math.round(timeline.delta);
-    const deltaSign = deltaRounded >= 0 ? '+' : '';
-    const deltaClass = deltaRounded >= 0 ? 'positive' : 'negative';
+    const timelineReservePct = Math.max(0, Math.min(50, timeline.reservePct ?? reservePct));
+    const resShare = timelineReservePct > 0 ? Math.min(28, Math.max(16, timelineReservePct * 0.9)) : 0;
+    const mainScale = (100 - resShare) / 100;
+    const resStart = 100 - resShare;
 
     const todayPosition = Math.max(0, Math.min(100, timeline.todayPositionPct));
     const startPosition = Math.max(0, Math.min(100, timeline.startPositionPct ?? 0));
     const resetPosition = Math.max(startPosition, Math.min(100, timeline.resetPositionPct));
-    const activeWidth = resetPosition - startPosition;
-    const usedFraction = (100 - weeklyLeft) / 100;
-    const usedBoundary = Math.min(resetPosition, startPosition + activeWidth * usedFraction);
+
+    const sPct = startPosition * mainScale;
+    const rPct = resetPosition * mainScale;
+    const nPct = todayPosition * mainScale;
+    const activeWidth = rPct - sPct;
+
+    const workPool = Math.max(0, 100 - timelineReservePct);
+    const usedFraction = workPool > 0 ? timeline.workPoolUsedPct / workPool : 1;
+    const usedBoundary = Math.min(rPct, sPct + activeWidth * usedFraction);
+
     const dayCount = Math.max(1, timeline.activeDays.length);
     const todayIdx = timeline.activeDays.findIndex((d) => d.isToday);
     const paceBoundary =
       todayIdx >= 0
         ? ((todayIdx + 1) / dayCount) * 100
         : (timeline.activeDays.filter((d) => d.isPast).length / dayCount) * 100;
-    const pacePct = Math.min(resetPosition, Math.max(startPosition, paceBoundary));
+    const rawPacePct = Math.min(resetPosition, Math.max(startPosition, paceBoundary));
+    const pPct = rawPacePct * mainScale;
 
-    const reserveBoundary = Math.max(startPosition, startPosition + activeWidth * ((100 - reservePct) / 100));
-    const usableEnd = Math.max(usedBoundary, reserveBoundary);
-    const weeklyReserveHtml = reservePct > 0
-      ? `<div class="week-bar-reserve${usedBoundary > reserveBoundary ? ' is-breached' : ''}" style="clip-path: inset(0 ${100 - resetPosition}% 0 ${reserveBoundary}%);" title="Weekly usage reserve: ${reservePct}%"></div>`
+    const resBorrowing = timeline.reserveUsedPct > 0;
+    const resEmpty = timelineReservePct > 0 && timeline.reserveRemainingPct === 0;
+    const resStateClass = resEmpty ? ' is-empty' : resBorrowing ? ' is-breached' : '';
+    const resLeftPct = timelineReservePct > 0 ? (timeline.reserveRemainingPct / timelineReservePct) * 100 : 0;
+    const resUsedPct = 100 - resLeftPct;
+    const resFillStart = resStart + (resShare * resUsedPct) / 100;
+    const resFillEnd = resStart + (resShare * resLeftPct) / 100;
+    const resRemainText = formatReservePct(timeline.reserveRemainingPct);
+
+    const weeklyReserveHtml = timelineReservePct > 0
+      ? isUsed
+        ? `<div class="week-bar-reserve${resStateClass}" style="clip-path: inset(0 0% 0 ${resFillStart}%);" title="Weekly reserve buffer: ${resRemainText}/${timelineReservePct}%"></div>
+           <div class="week-bar-fill used" style="clip-path: inset(0 ${100 - resFillStart}% 0 ${resStart}%);"></div>`
+        : `<div class="week-bar-reserve${resStateClass}" style="clip-path: inset(0 ${100 - resFillEnd}% 0 ${resStart}%);" title="Weekly reserve buffer: ${resRemainText}/${timelineReservePct}%"></div>`
       : '';
-    const weeklyReserveTickHtml = reservePct > 0
-      ? `<div class="reserve-tick" style="left: ${reserveBoundary}%;" title="Weekly reserve (${reservePct}%)"></div>`
+    const weeklyReserveTickHtml = timelineReservePct > 0
+      ? `<div class="reserve-tick${resStateClass}" style="left: ${resStart}%;" title="Weekly reserve (${resRemainText}/${timelineReservePct}%)"></div>`
       : '';
 
-    // Strictly clip weekly bar fill inside active window [startPosition, resetPosition]
+    // Strictly clip weekly bar fill inside active window [sPct, rPct]
     const weeklyBarsHtml = isUsed
       ? `
-        <div class="week-bar-fill ${weeklyColorClass}" style="clip-path: inset(0 ${100 - usableEnd}% 0 ${usedBoundary}%);"></div>
-        <div class="week-bar-fill used" style="clip-path: inset(0 ${100 - usedBoundary}% 0 ${startPosition}%);"></div>
+        <div class="week-bar-fill ${weeklyColorClass}" style="clip-path: inset(0 ${100 - rPct}% 0 ${usedBoundary}%);"></div>
+        <div class="week-bar-fill used" style="clip-path: inset(0 ${100 - usedBoundary}% 0 ${sPct}%);"></div>
         ${weeklyReserveHtml}
       `
       : `
-        <div class="week-bar-fill ${weeklyColorClass}" style="clip-path: inset(0 ${100 - usableEnd}% 0 ${usedBoundary}% round 9999px);"></div>
+        <div class="week-bar-fill ${weeklyColorClass}" style="clip-path: inset(0 ${100 - rPct}% 0 ${usedBoundary}% round 9999px);"></div>
         ${weeklyReserveHtml}
       `;
 
     const dividersHtml = timeline.activeDays.map(() => '<div class="week-bar-seg"></div>').join('');
 
+    const todayDeltaRounded = Math.round(timeline.todayDeltaPct);
+    const todayDeltaSign = todayDeltaRounded >= 0 ? '+' : '';
+    const todayDeltaClass =
+      timeline.futureDebtPct > 0
+        ? 'danger'
+        : timeline.reserveUsedPct > 0 || todayDeltaRounded < 0
+          ? 'negative'
+          : 'positive';
+
+    const reserveBadgeHtml = timelineReservePct > 0
+      ? `<span class="reserve-badge${resStateClass}" title="Weekly reserve buffer: ${resRemainText}/${timelineReservePct}%">${resRemainText}/${timelineReservePct}%</span>`
+      : '';
+
     weeklySectionHtml = `
       <div class="week-bar-wrap">
         <div class="week-bar-track">
           ${weeklyBarsHtml}
         </div>
-        <div class="week-bar-dividers">${dividersHtml}</div>
-        <div class="pace-tick" style="left: ${pacePct}%;"></div>
+        <div class="week-bar-dividers" style="width: ${100 - resShare}%;">${dividersHtml}</div>
+        <div class="pace-tick" style="left: ${pPct}%;"></div>
         ${weeklyReserveTickHtml}
-        <div class="time-tick today" style="left: ${todayPosition}%;" title="Now ${escapeHtml(timeline.todayText)}"></div>
-        <div class="time-tick reset" style="left: ${resetPosition}%;" title="Reset ${escapeHtml(timeline.resetText)}"></div>
+        <div class="time-tick today" style="left: ${nPct}%;" title="Now ${escapeHtml(timeline.todayText)}"></div>
+        <div class="time-tick reset" style="left: ${rPct}%;" title="Reset ${escapeHtml(timeline.resetText)}"></div>
       </div>
 
       <div class="weekly-bottom-row">
         <span class="weekly-reset-text">Resets in ${timeline.resetDaysLeft}d ${timeline.resetHoursLeft}h</span>
-        <span class="today-badge ${deltaClass}">Today ${deltaSign}${deltaRounded}%</span>
+        <span class="weekly-badges">${reserveBadgeHtml}<span class="today-badge ${todayDeltaClass}">Today ${todayDeltaSign}${todayDeltaRounded}%</span></span>
       </div>
     `;
   } else if (hasWeeklyPct) {
-    const usedBoundary = 100 - weeklyLeft;
-    const reserveBoundary = Math.max(0, 100 - reservePct);
-    const usableEnd = Math.max(usedBoundary, reserveBoundary);
+    const resShare = reservePct > 0 ? Math.min(28, Math.max(16, reservePct * 0.9)) : 0;
+    const resStart = 100 - resShare;
+    const workPool = Math.max(0, 100 - reservePct);
+    const actualUsed = 100 - weeklyLeft;
+    const workPoolUsed = Math.min(workPool, actualUsed);
+    const reserveUsed = Math.max(0, Math.min(reservePct, actualUsed - workPool));
+    const reserveRemaining = Math.max(0, reservePct - reserveUsed);
+    const resStateClass = reservePct > 0 && reserveRemaining === 0 ? ' is-empty' : reserveUsed > 0 ? ' is-breached' : '';
+    const usedBoundary = workPool > 0 ? (workPoolUsed / workPool) * resStart : resStart;
+    const resLeftPct = reservePct > 0 ? (reserveRemaining / reservePct) * 100 : 0;
+    const resFillStart = resStart + (resShare * (100 - resLeftPct)) / 100;
+    const resFillEnd = resStart + (resShare * resLeftPct) / 100;
+    const resRemainText = formatReservePct(reserveRemaining);
     const weeklyReserveHtml = reservePct > 0
-      ? `<div class="week-bar-reserve${usedBoundary > reserveBoundary ? ' is-breached' : ''}" style="clip-path: inset(0 0 0 ${reserveBoundary}%);" title="Weekly usage reserve: ${reservePct}%"></div>`
+      ? isUsed
+        ? `<div class="week-bar-reserve${resStateClass}" style="clip-path: inset(0 0% 0 ${resFillStart}%);" title="Weekly reserve buffer: ${resRemainText}/${reservePct}%"></div>
+           <div class="week-bar-fill used" style="clip-path: inset(0 ${100 - resFillStart}% 0 ${resStart}%);"></div>`
+        : `<div class="week-bar-reserve${resStateClass}" style="clip-path: inset(0 ${100 - resFillEnd}% 0 ${resStart}%);" title="Weekly reserve buffer: ${resRemainText}/${reservePct}%"></div>`
       : '';
     const weeklyReserveTickHtml = reservePct > 0
-      ? `<div class="reserve-tick" style="left: ${reserveBoundary}%;" title="Weekly reserve (${reservePct}%)"></div>`
+      ? `<div class="reserve-tick${resStateClass}" style="left: ${resStart}%;" title="Weekly reserve (${resRemainText}/${reservePct}%)"></div>`
       : '';
     const weeklyBarsHtml = isUsed
       ? `
-        <div class="week-bar-fill ${weeklyColorClass}" style="clip-path: inset(0 ${100 - usableEnd}% 0 ${usedBoundary}%);"></div>
-        <div class="week-bar-fill used" style="clip-path: inset(0 ${weeklyLeft}% 0 0);"></div>
+        <div class="week-bar-fill ${weeklyColorClass}" style="clip-path: inset(0 ${100 - resStart}% 0 ${usedBoundary}%);"></div>
+        <div class="week-bar-fill used" style="clip-path: inset(0 ${100 - usedBoundary}% 0 0);"></div>
         ${weeklyReserveHtml}
       `
       : `
-        <div class="week-bar-fill ${weeklyColorClass}" style="clip-path: inset(0 ${100 - usableEnd}% 0 ${usedBoundary}% round 9999px);"></div>
+        <div class="week-bar-fill ${weeklyColorClass}" style="clip-path: inset(0 ${100 - resStart}% 0 ${usedBoundary}% round 9999px);"></div>
         ${weeklyReserveHtml}
       `;
     const statusText = weeklyLeft >= 100 ? 'Ready · starts on first use' : 'Reset time unavailable';
     const badgeClass = weeklyLeft >= 100 ? 'positive' : 'negative';
     const badgeText = weeklyLeft >= 100 ? 'Full' : weekly.label;
+    const reserveBadgeHtml = reservePct > 0
+      ? `<span class="reserve-badge${resStateClass}" title="Weekly reserve buffer: ${resRemainText}/${reservePct}%">${resRemainText}/${reservePct}%</span>`
+      : '';
 
     weeklySectionHtml = `
       <div class="week-bar-wrap">
         <div class="week-bar-track">
           ${weeklyBarsHtml}
         </div>
+        ${weeklyReserveTickHtml}
       </div>
 
       <div class="weekly-bottom-row">
         <span class="weekly-reset-text">${statusText}</span>
-        <span class="today-badge ${badgeClass}">${badgeText}</span>
+        <span class="weekly-badges">${reserveBadgeHtml}<span class="today-badge ${badgeClass}">${badgeText}</span></span>
       </div>
     `;
   } else {

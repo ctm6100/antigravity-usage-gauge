@@ -40,7 +40,7 @@ test('standalone reads live buckets and then the same cached data and pacing set
 
   const live = await run(['--data_dir', dataDir]);
   assert.equal(live.stderr, '');
-  assert.match(live.stdout, /^Gemini\n  Weekly: 37% left \(live, captured .+\); resets .+; safe\/workday 0\.0%/);
+  assert.match(live.stdout, /^Gemini\n  Weekly: 37% left \(live, captured .+\); resets .+; safe\/workday \d+\.\d+%/);
   assert.match(live.stdout, /5-hour: 0% left \(live, captured .+\); reset unknown/);
   assert.match(live.stdout, /Claude & GPT\n  Weekly: 65% left \(live, captured /);
   assert.match(live.stdout, /5-hour: 80% left \(live, captured /);

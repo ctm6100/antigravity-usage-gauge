@@ -477,6 +477,42 @@ body {
   background: color-mix(in srgb, var(--warning) 14%, transparent);
 }
 
+.today-badge.danger {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+}
+
+.weekly-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.reserve-badge {
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 6px;
+  border-radius: 9999px;
+  white-space: nowrap;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.reserve-badge.is-breached {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  border-color: color-mix(in srgb, var(--warning) 30%, transparent);
+}
+
+.reserve-badge.is-empty {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+}
+
 /* Full-Week Continuous Gradient Bar */
 .week-bar-wrap {
   position: relative;
@@ -540,6 +576,10 @@ body {
   );
 }
 
+.week-bar-reserve.is-empty {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+}
+
 .reserve-tick {
   position: absolute;
   top: -2px;
@@ -552,9 +592,18 @@ body {
   z-index: 4;
 }
 
+.reserve-tick.is-breached {
+  background: var(--warning);
+}
+
+.reserve-tick.is-empty {
+  background: var(--danger);
+}
+
 .week-bar-dividers {
   position: absolute;
-  inset: 0;
+  inset: 0 auto 0 0;
+  width: 100%;
   display: flex;
   pointer-events: none;
 }
@@ -631,6 +680,16 @@ body {
   position: absolute;
 }
 
+.tl-top-now-lane {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.tl-pill-reserve-anchor {
+  right: 0;
+}
+
 .tl-top-track .tl-pill-anchor {
   bottom: 6px;
 }
@@ -664,6 +723,18 @@ body {
   background: color-mix(in srgb, var(--warning) 80%, transparent);
 }
 
+.tl-stem.reserve {
+  background: color-mix(in srgb, var(--accent) 80%, transparent);
+}
+
+.tl-stem.reserve.is-breached {
+  background: color-mix(in srgb, var(--warning) 80%, transparent);
+}
+
+.tl-stem.reserve.is-empty {
+  background: color-mix(in srgb, var(--danger) 80%, transparent);
+}
+
 .tl-pill {
   display: inline-flex;
   align-items: center;
@@ -687,6 +758,25 @@ body {
   color: var(--warning);
   background: color-mix(in srgb, var(--warning) 12%, var(--card));
   border: 1px solid color-mix(in srgb, var(--warning) 28%, transparent);
+}
+
+.tl-pill.reserve {
+  padding: 2px 6px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.tl-pill.reserve.is-breached {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--warning) 32%, transparent);
+}
+
+.tl-pill.reserve.is-empty {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--danger) 32%, transparent);
 }
 
 .tl-dot {
@@ -717,6 +807,10 @@ body {
   width: 100%;
 }
 
+.week-days-main {
+  display: flex;
+}
+
 .week-day-label {
   flex: 1;
   text-align: center;
@@ -724,6 +818,20 @@ body {
   font-weight: 600;
   color: var(--fg);
   opacity: 0.55;
+}
+
+.week-day-label.is-reserve {
+  flex: none;
+}
+
+.week-day-label.is-reserve.is-breached {
+  color: var(--warning);
+  opacity: 0.9;
+}
+
+.week-day-label.is-reserve.is-empty {
+  color: var(--danger);
+  opacity: 0.9;
 }
 
 .week-day-label.is-today {
