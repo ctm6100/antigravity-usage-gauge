@@ -86,7 +86,7 @@ function syncHostTheme(ctx: ReturnType<App['getHostContext']>) {
 }
 
 const root = document.getElementById('app') as HTMLElement;
-const app = new App({ name: 'agy-usage-gauge', version: '0.4.3' });
+const app = new App({ name: 'agy-usage-gauge', version: '0.5.0' });
 
 function applyHostContext(ctx: ReturnType<App['getHostContext']>) {
   if (!ctx) return;

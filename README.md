@@ -7,7 +7,7 @@
 Track **Gemini** and **Claude & GPT** weekly quota pacing, live **5-hour reset countdowns**, **Nano Banana** image status, and active model **Context (`CTX`)** usage in a terminal, inside Antigravity, or as an always-on-top floating widget. Quota bars track shared quota buckets, while the CTX card tracks the active conversation's live context window.
 
 ![Antigravity Plugin](https://img.shields.io/badge/Antigravity-Plugin-8b7cf6?style=flat-square)
-![Version](https://img.shields.io/badge/Version-0.4.3-a78bfa?style=flat-square)
+![Version](https://img.shields.io/badge/Version-0.5.0-a78bfa?style=flat-square)
 ![MCP App](https://img.shields.io/badge/MCP-App-60a5fa?style=flat-square)
 ![Tauri v2](https://img.shields.io/badge/Tauri-v2-f97316?style=flat-square&logo=tauri&logoColor=white)
 ![Node >= 22](https://img.shields.io/badge/Node-%3E%3D22-34d399?style=flat-square&logo=node.js&logoColor=white)
@@ -16,7 +16,11 @@ Track **Gemini** and **Claude & GPT** weekly quota pacing, live **5-hour reset c
 
 </div>
 
-## What's New in v0.4.3
+## What's New in v0.5.0
+
+- **Weekly Reserve UX Redesign & Stateless Buffer Math (v0.5.0)**: Divided workday goals from `(100 - reservePct)%` so overspend drains the reserve buffer first (keeping future days intact) and later underspend refills the reserve automatically before adding surplus headroom; moved the reserve zone behind the Reset marker with a dot-less `x/y%` top-row pill (non-overlapping `Now` lane), a 3-state `Today +-%` badge below the bar, and matching reserve badges in the floating expanded card (including reset-time-unavailable pools) (#1).
+- **Proportional Split for Non-Midnight Working Reset Days (v0.5.0)**: Kept both the cycle-start day and reset day visible throughout the 7-day cycle when the reset day is a working day and reset time is not `00:00` local time, scaled quota budgets and `prorateToday` weights by each day's active share, and bounded weekly bar fills strictly to `[startPositionPct, resetPositionPct]` (#2).
+- **5-Hour Countdown at 100% Used & Version Sync (v0.5.0)**: Kept the 5h percentage and live reset countdown visible when the 5h window reaches 100% used (`0%` left) while weekly quota remains, preserved future `fiveHourResetAt` across partial updates omitting `reset_time`, parsed proto3-omitted zero CLI buckets with a valid `reset_time`, and synced `plugin.json`, `package-lock.json`, and MCP `serverInfo.version` with `package.json` (#3).
 
 - **Nano Banana Durable State, Multi-Scope Fallback & Hardening (v0.4.3)**: Added file-locked atomic persistence (`nano-banana-state.json`) with 48-hour recovery, max-horizon cleared watermarks, scan-completeness guards, persisted per-conversation caches, and durable undated-step timestamps; wired active-conversation scoping with chained multi-scope `fallbackQuota` restoration and recursion-guarded UI expiry; switched live refreshes to non-blocking scope-isolated async scans running in parallel with quota fetches; added countdown-less 429 & split 503 parsing, fractional/millisecond reset durations, explicit `tool_call_id` matching without FIFO fallthrough, truncation-aware ordered transcript merging, and symlink/FIFO/inode path safety.
 
