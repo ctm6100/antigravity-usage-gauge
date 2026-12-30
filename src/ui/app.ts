@@ -1,5 +1,14 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { updateTimelineClock } from '../core/pacing';
+import {
+  DEFAULT_FRESHNESS_GUARD_MS,
+  ERROR_RETRY_DELAYS_MS,
+  RESET_RETRY_DELAYS_MS,
+  earliestFutureResetMs,
+  nextLiveRefreshDelayMs,
+  pendingResetSignature,
+  quotaPayloadSignature,
+} from '../core/poll-scheduler';
 import type {
   ColorMode,
   PoolId,
@@ -10,6 +19,7 @@ import { renderContextCard } from './context-card';
 import { NEON_BANANA_ICON } from './icons';
 import { tickNanoBananaAgeElements } from './nano-banana-row';
 import { formatFiveHourCountdown, renderDedicatedPool, renderPoolCard } from './pool-cards';
+import { RefreshStatus } from './refresh-status';
 
 const DAY_PILLS = [
   { dow: 0, label: 'S' },
@@ -35,6 +45,24 @@ let floatingNotice: string | null = null;
 let appConnected = false;
 let lastSyncedHostThemeKey = '';
 let pendingHostContext: ReturnType<App['getHostContext']> | undefined;
+let lastActivityMs = Date.now();
+let countdownInterval: number | null = null;
+let contextPollInterval: number | null = null;
+let liveRefreshTimer: number | null = null;
+let activeResetKey = '';
+let resetRetryCount = 0;
+let requestGeneration = 0;
+let configSavesInFlight = 0;
+const refreshStatus = new RefreshStatus();
+
+function syncResetRetryState(currentPayload: StructuredGaugePayload | null, nowMs: number): string {
+  const key = currentPayload ? pendingResetSignature(currentPayload, nowMs) : '';
+  if (key !== activeResetKey) {
+    activeResetKey = key;
+    resetRetryCount = 0;
+  }
+  return key;
+}
 
 const HOST_THEME_KEYS = [
   '--color-background-primary',
@@ -120,15 +148,96 @@ app.onhostcontextchanged = (ctx) => {
   applyHostContext(ctx);
 };
 
+function syncCountdownTimer() {
+  const needsTick = !document.hidden && (payload !== null || refreshStatus.checking || refreshStatus.errorPending);
+  if (needsTick && countdownInterval === null) {
+    countdownInterval = window.setInterval(tickFiveHourTimers, 1_000);
+  } else if (!needsTick && countdownInterval !== null) {
+    window.clearInterval(countdownInterval);
+    countdownInterval = null;
+  }
+}
+
+function stopLiveRefreshTimer() {
+  if (liveRefreshTimer !== null) {
+    window.clearTimeout(liveRefreshTimer);
+    liveRefreshTimer = null;
+  }
+}
+
+function scheduleLiveRefresh() {
+  stopLiveRefreshTimer();
+  if (isRefreshing) return;
+  const nowMs = Date.now();
+  const pendingKey = syncResetRetryState(payload, nowMs);
+  const resetPending = pendingKey !== '' && resetRetryCount < RESET_RETRY_DELAYS_MS.length;
+  const errorPending = refreshStatus.errorPending && refreshStatus.errorRetryCount < ERROR_RETRY_DELAYS_MS.length;
+  let delay = nextLiveRefreshDelayMs({
+    hidden: document.hidden,
+    paused: false,
+    idleMs: nowMs - lastActivityMs,
+    nextResetAtMs: payload ? earliestFutureResetMs(payload, nowMs) : null,
+    nowMs,
+    resetPending: pendingKey !== '',
+    resetRetryCount,
+    errorPending: refreshStatus.errorPending,
+    errorRetryCount: refreshStatus.errorRetryCount,
+  });
+  if (delay <= 0) {
+    refreshStatus.nextCheckAtMs = 0;
+    return;
+  }
+  delay = refreshStatus.schedule(delay, resetPending ? 'reset' : errorPending ? 'error' : 'normal', nowMs);
+  refreshStatus.tick(root, payload, refreshStatus.ui(resetRetryCount));
+  liveRefreshTimer = window.setTimeout(() => {
+    liveRefreshTimer = null;
+    if (!document.hidden) {
+      if (!isRefreshing) {
+        if (refreshStatus.retryKind === 'reset') {
+          resetRetryCount += 1;
+          void refreshUsageState(true, false);
+        } else {
+          if (refreshStatus.retryKind === 'error') refreshStatus.errorRetryCount += 1;
+          void refreshUsageState(true, refreshStatus.retryKind === 'normal');
+        }
+      }
+    } else {
+      scheduleLiveRefresh();
+    }
+  }, delay);
+}
+
+function syncContextPollTimer() {
+  if (!document.hidden && contextPollInterval === null) {
+    contextPollInterval = window.setInterval(() => {
+      if (!drawerOpen && !isRefreshing && !document.hidden) {
+        void pollContextState();
+      }
+    }, 5_000);
+  } else if (document.hidden && contextPollInterval !== null) {
+    window.clearInterval(contextPollInterval);
+    contextPollInterval = null;
+  }
+}
+
 function tickFiveHourTimers() {
   const nowMs = Date.now();
+  refreshStatus.tick(root, payload, refreshStatus.ui(resetRetryCount));
   let nbExpired = false;
+  let quotaResetExpired = false;
   root.querySelectorAll<HTMLElement>('[data-five-hour-reset]').forEach((el) => {
-    const text = formatFiveHourCountdown(el.dataset.fiveHourReset, nowMs);
+    const resetVal = el.dataset.fiveHourReset;
+    const text = formatFiveHourCountdown(resetVal, nowMs);
     const label = el.querySelector('.five-hour-timer-text');
     if (text === null) {
-      el.style.display = 'none';
-      if (el.dataset.nbReset === '1') nbExpired = true;
+      if (el.dataset.nbReset === '1') {
+        el.style.display = 'none';
+        nbExpired = true;
+      } else {
+        quotaResetExpired ||= el.dataset.resetExpired !== '1';
+        el.dataset.resetExpired = '1';
+        if (label) label.textContent = 'Reset due';
+      }
     } else if (label) {
       label.textContent = text;
     }
@@ -137,6 +246,11 @@ function tickFiveHourTimers() {
   if (nbExpired && payload) {
     payload = { ...payload, now: new Date(nowMs).toISOString() };
     render();
+  }
+  if (quotaResetExpired || (payload && pendingResetSignature(payload, nowMs) !== activeResetKey)) {
+    if (payload) render();
+    syncCountdownTimer();
+    scheduleLiveRefresh();
   }
 }
 
@@ -155,10 +269,11 @@ async function init() {
 
   // Fallback: if no toolresult arrived yet, try fetching state
   if (!payload) {
+    const generation = ++requestGeneration;
     try {
       const res = await app.callServerTool({ name: 'get_usage_state', arguments: { refresh: false } });
       const sc = res?.structuredContent as StructuredGaugePayload | undefined;
-      if (sc && sc.timelines && sc.config) {
+      if (!payload && generation === requestGeneration && sc && sc.timelines && sc.config) {
         payload = sc;
         render();
       }
@@ -171,88 +286,142 @@ async function init() {
     root.innerHTML = `<div class="loading-state">Failed to connect to Usage Gauge server.</div>`;
   }
 
-  if (payload) void refreshUsageState(true);
+  if (payload) void refreshUsageState(true, true);
   void syncFloatingStatus('status');
 
-  setInterval(tickFiveHourTimers, 1_000);
-
-  setInterval(() => {
-    if (!drawerOpen && !isRefreshing && !document.hidden) {
-      void pollContextState();
+  document.addEventListener('visibilitychange', () => {
+    syncCountdownTimer();
+    syncContextPollTimer();
+    if (document.hidden) {
+      stopLiveRefreshTimer();
+    } else {
+      lastActivityMs = Date.now();
+      resetRetryCount = 0;
+      refreshStatus.resetRetries();
+      if (!isRefreshing) {
+        void refreshUsageState(true, true);
+      }
+      scheduleLiveRefresh();
     }
-  }, 5_000);
+  });
+  for (const event of ['pointerdown', 'pointermove', 'keydown'] as const) {
+    document.addEventListener(event, () => {
+      lastActivityMs = Date.now();
+      scheduleLiveRefresh();
+    }, { passive: true });
+  }
 
-  setInterval(() => {
-    if (!drawerOpen) {
-      if (payload) render();
-      if (!isRefreshing) void refreshUsageState(true);
-    }
-  }, 60_000);
+  syncCountdownTimer();
+  syncContextPollTimer();
+  scheduleLiveRefresh();
 }
 
 async function pollContextState() {
-  if (contextPollInFlight || !payload) return;
+  if (contextPollInFlight || isRefreshing || configSavesInFlight || !payload) return;
+  const generation = ++requestGeneration;
   contextPollInFlight = true;
   try {
     const res = await app.callServerTool({ name: 'get_usage_state', arguments: { refresh: false } });
     const sc = res?.structuredContent as StructuredGaugePayload | undefined;
-    if (!sc) return;
+    if (!sc || generation !== requestGeneration) return;
+    const quotaChanged = sc.timelines && sc.config && quotaPayloadSignature(sc) !== quotaPayloadSignature(payload);
     const contextChanged = 'context' in sc && sc.context?.etag !== payload.context?.etag;
     const nbChanged = 'nanoBanana' in sc && sc.nanoBanana?.etag !== payload.nanoBanana?.etag;
     const nbVisChanged = sc.config?.showNanoBanana !== undefined &&
       sc.config.showNanoBanana !== payload.config.showNanoBanana;
-    if (contextChanged || nbChanged || nbVisChanged) {
-      payload = {
-        ...payload,
-        ...(nbChanged && sc.now ? { now: sc.now } : {}),
-        ...(contextChanged ? { context: sc.context ?? null } : {}),
-        ...(nbChanged ? { nanoBanana: sc.nanoBanana ?? null } : {}),
-        ...(nbVisChanged ? { config: { ...payload.config, showNanoBanana: sc.config.showNanoBanana } } : {}),
-      };
+    if (quotaChanged || contextChanged || nbChanged || nbVisChanged) {
+      if (quotaChanged || contextChanged || nbChanged) {
+        lastActivityMs = Date.now();
+      }
+      payload = quotaChanged
+        ? {
+            ...sc,
+            context: 'context' in sc ? (sc.context ?? null) : payload.context,
+            nanoBanana: 'nanoBanana' in sc ? (sc.nanoBanana ?? null) : payload.nanoBanana,
+          }
+        : {
+            ...payload,
+            ...(nbChanged && sc.now ? { now: sc.now } : {}),
+            ...(contextChanged ? { context: sc.context ?? null } : {}),
+            ...(nbChanged ? { nanoBanana: sc.nanoBanana ?? null } : {}),
+            ...(nbVisChanged ? { config: { ...payload.config, showNanoBanana: sc.config.showNanoBanana } } : {}),
+          };
       render();
+      if (quotaChanged) scheduleLiveRefresh();
     }
-  } catch {
-    // Ignore transient poll errors.
+  } catch (err) {
+    console.warn('Failed to poll usage state:', err);
   } finally {
     contextPollInFlight = false;
   }
 }
 
-async function refreshUsageState(silent = false) {
-  if (isRefreshing) return;
+async function refreshUsageState(silent = false, useFreshnessGuard = false) {
+  if (isRefreshing) {
+    if (!silent) {
+      refreshStatus.acknowledge();
+      resetRetryCount = 0;
+      refreshStatus.resetRetries();
+      render();
+    }
+    return;
+  }
+  const generation = ++requestGeneration;
   isRefreshing = true;
-  if (!silent) render();
+  stopLiveRefreshTimer();
+  refreshStatus.begin(payload, !silent);
+  if (!silent) {
+    lastActivityMs = Date.now();
+    resetRetryCount = 0;
+    refreshStatus.resetRetries();
+  }
+  render();
+  const slowTimer = window.setTimeout(() => refreshStatus.tick(root, payload, refreshStatus.ui(resetRetryCount)), 1_201);
   try {
-    const res = await app.callServerTool({ name: 'get_usage_state', arguments: {} });
+    const args = useFreshnessGuard ? { minAgeMs: DEFAULT_FRESHNESS_GUARD_MS } : {};
+    const res = await app.callServerTool({ name: 'get_usage_state', arguments: args });
     const sc = res?.structuredContent as StructuredGaugePayload | undefined;
+    if (generation !== requestGeneration) return;
     if (sc && sc.timelines && sc.config) {
+      refreshStatus.accept(payload, sc);
       payload = sc;
+    } else {
+      refreshStatus.fail('Invalid usage response');
     }
   } catch (err) {
     console.error('Failed to refresh usage state:', err);
+    if (generation === requestGeneration) refreshStatus.fail(err);
   } finally {
+    window.clearTimeout(slowTimer);
     isRefreshing = false;
+    refreshStatus.finish();
     render();
+    scheduleLiveRefresh();
   }
 }
 
 async function saveConfigPatch(patch: Partial<UsageConfig>) {
   if (!payload) return;
+  const generation = ++requestGeneration;
+  configSavesInFlight += 1;
   const nextConfig: UsageConfig = { ...payload.config, ...patch };
   payload = { ...payload, config: nextConfig };
   render();
   try {
     const res = await app.callServerTool({
       name: 'save_config',
-      arguments: nextConfig as unknown as Record<string, unknown>,
+      arguments: { ...nextConfig },
     });
     const sc = res?.structuredContent as StructuredGaugePayload | undefined;
-    if (sc && sc.timelines && sc.config) {
+    if (generation === requestGeneration && sc && sc.timelines && sc.config) {
       payload = sc;
       render();
     }
   } catch (err) {
     console.error('Failed to save config:', err);
+  } finally {
+    configSavesInFlight -= 1;
+    scheduleLiveRefresh();
   }
 }
 
@@ -318,7 +487,8 @@ function render() {
         </div>
       </div>
       <div class="controls-right">
-        <button class="icon-btn${isRefreshing ? ' spinning' : ''}" id="refresh-toggle" type="button" title="Refresh Quota" aria-label="Refresh Quota">
+        ${refreshStatus.render(payload)}
+        <button class="icon-btn${isRefreshing ? ' spinning' : ''}" id="refresh-toggle" type="button" title="Refresh Quota" aria-label="Refresh Quota" aria-busy="${isRefreshing && refreshStatus.manual}"${isRefreshing && refreshStatus.manual ? ' disabled' : ''}>
           ${REFRESH_SVG}
         </button>
         <button class="icon-btn${floatingOpen ? ' active' : ''}" id="floating-toggle" type="button" title="Toggle Floating Widget" aria-label="Toggle Floating Widget">
@@ -335,15 +505,15 @@ function render() {
     ${renderContextCard(current.context, { detailsOpen: contextDetailsOpen })}
 
     <div class="cards-grid">
-      ${renderPoolCard('gemini', payload.pools.gemini, timelines.gemini, colorMode, payload)}
-      ${renderPoolCard('claude', payload.pools.claude, timelines.claude, colorMode, payload)}
-      ${current.dedicatedPools.map((pool) => renderDedicatedPool(pool, current, colorMode)).join('')}
+      ${renderPoolCard('gemini', payload.pools.gemini, timelines.gemini, colorMode, payload, refreshStatus.ui(resetRetryCount))}
+      ${renderPoolCard('claude', payload.pools.claude, timelines.claude, colorMode, payload, refreshStatus.ui(resetRetryCount))}
+      ${current.dedicatedPools.map((pool) => renderDedicatedPool(pool, current, colorMode, refreshStatus.ui(resetRetryCount))).join('')}
     </div>
 
     <div class="global-summary-strip">
       <span>Reserve: ${config.reservePct}%</span>
       <div class="controls-right">
-        <button class="icon-btn${isRefreshing ? ' spinning' : ''}" id="refresh-toggle-bottom" type="button" title="Refresh Quota" aria-label="Refresh Quota">
+        <button class="icon-btn${isRefreshing ? ' spinning' : ''}" id="refresh-toggle-bottom" type="button" title="Refresh Quota" aria-label="Refresh Quota" aria-busy="${isRefreshing && refreshStatus.manual}"${isRefreshing && refreshStatus.manual ? ' disabled' : ''}>
           ${REFRESH_SVG}
         </button>
         <button class="icon-btn${floatingOpen ? ' active' : ''}" id="floating-toggle-bottom" type="button" title="Toggle Floating Widget" aria-label="Toggle Floating Widget">
@@ -357,11 +527,13 @@ function render() {
   `;
 
   bindEvents();
+  syncCountdownTimer();
 }
 
 function bindEvents() {
   root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      lastActivityMs = Date.now();
       const mode = btn.dataset.mode as ColorMode;
       if (payload && mode !== payload.config.colorMode) {
         void saveConfigPatch({ colorMode: mode });
@@ -371,6 +543,7 @@ function bindEvents() {
 
   root.querySelectorAll<HTMLButtonElement>('[data-toggle-mode]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      lastActivityMs = Date.now();
       if (!payload) return;
       const next: ColorMode = payload.config.colorMode === 'remaining' ? 'used' : 'remaining';
       void saveConfigPatch({ colorMode: next });
@@ -379,6 +552,7 @@ function bindEvents() {
 
   root.querySelectorAll<HTMLButtonElement>('[data-dow]').forEach((btn) => {
     btn.addEventListener('click', () => {
+      lastActivityMs = Date.now();
       if (!payload) return;
       const dow = Number(btn.dataset.dow);
       const exists = payload.config.workDays.includes(dow);
@@ -391,14 +565,17 @@ function bindEvents() {
   });
 
   const toggleDrawer = () => {
+    lastActivityMs = Date.now();
     drawerOpen = !drawerOpen;
     render();
+    scheduleLiveRefresh();
   };
   const triggerRefresh = () => {
-    void refreshUsageState(false);
+    void refreshUsageState(false, false);
   };
   root.querySelector('#refresh-toggle')?.addEventListener('click', triggerRefresh);
   root.querySelector('#refresh-toggle-bottom')?.addEventListener('click', triggerRefresh);
+  root.querySelectorAll('[data-retry-now]').forEach((btn) => btn.addEventListener('click', triggerRefresh));
   const triggerFloating = () => {
     void syncFloatingStatus('toggle');
   };

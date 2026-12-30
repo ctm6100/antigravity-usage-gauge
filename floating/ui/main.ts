@@ -1,4 +1,14 @@
 import type { QuotaWindow } from '../../src/core/quota-buckets.js';
+import {
+  DEFAULT_FRESHNESS_GUARD_MS,
+  ERROR_RETRY_DELAYS_MS,
+  RESET_RETRY_DELAYS_MS,
+  bucketCapturedMs,
+  earliestFutureResetMs,
+  nextLiveRefreshDelayMs,
+  pendingResetSignature,
+  quotaPayloadSignature,
+} from '../../src/core/poll-scheduler.js';
 import type {
   ColorMode,
   DedicatedPoolSnapshot,
@@ -12,13 +22,13 @@ import type {
 import { renderContextCard } from '../../src/ui/context-card.js';
 import { CLAUDE_ICON, GEMINI_ICON, NEON_BANANA_ICON } from '../../src/ui/icons.js';
 import { renderNanoBananaFooter, renderNanoBananaPillDot, tickNanoBananaAgeElements } from '../../src/ui/nano-banana-row.js';
+import { RefreshStatus, bucketView, escapeAttribute, renderBucketQualifier, renderResetStatus } from '../../src/ui/refresh-status.js';
 
 const PILL_WIDTH = 348;
 const PILL_HEIGHT = 48;
 const PILL_COLLAPSE_DELAY_MS = 750;
 const PILL_EXPAND_DELAY_MS = 300;
 const EXPANDED_WIDTH = 368;
-const AUTO_REFRESH_MS = 60_000;
 const CONTEXT_POLL_MS = 5_000;
 const PILL_WINDOW_STORAGE_KEY = 'agy-floating-pill-window';
 const DAY_PILLS = [
@@ -35,6 +45,9 @@ interface TauriWindowGlobal {
   __TAURI__?: {
     core?: {
       invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+    event?: {
+      listen?: <T>(event: string, cb: (e: { payload: T }) => void) => Promise<() => void>;
     };
   };
   __TAURI_INTERNALS__?: {
@@ -164,6 +177,7 @@ function formatPillPct(
   mode: ColorMode,
 ): string {
   const raw = pillWindow === '5h' ? pool?.fiveHourLeft : pool?.weeklyLeft;
+  if (pool && state.payload && bucketView(pool, pillWindow === '5h' ? 'fiveHour' : 'weekly', state.payload, {}, Date.now()).expired) return '—';
   if (raw === null || raw === undefined) return '--%';
   const left = Math.max(0, Math.min(100, Math.round(raw)));
   const pct = mode === 'used' ? 100 - left : left;
@@ -179,6 +193,9 @@ function renderPillBar(
 ): string {
   const isUsed = colorMode === 'used';
   const raw = pillWindow === '5h' ? pool?.fiveHourLeft : pool?.weeklyLeft;
+  if (pool && state.payload && bucketView(pool, pillWindow === '5h' ? 'fiveHour' : 'weekly', state.payload, {}, Date.now()).expired) {
+    return '<div class="pill-bar-track is-reset-due"></div>';
+  }
   if (raw === null || raw === undefined) {
     return '<div class="pill-bar-track"></div>';
   }
@@ -229,8 +246,8 @@ function bucketStatus(
   const weekly = win === 'weekly';
   const value = weekly ? pool.weeklyLeft : pool.fiveHourLeft;
   if (value === null) return { label: 'Unavailable', expired: false };
-  const reset = weekly ? pool.resetAt : pool.fiveHourResetAt;
-  const expired = Boolean(reset && Date.parse(reset) <= Date.parse(payload.now));
+  const nowMs = Math.max(Date.parse(payload.now) || 0, Date.now());
+  const { expired } = bucketView(pool, win, payload, {}, nowMs);
   const sharedSource =
     pool.id === 'gemini' || pool.id === 'claude' ? payload.poolSources?.[pool.id] : payload.source;
   const live =
@@ -258,13 +275,23 @@ function formatFiveHourCountdown(resetAt: string | undefined, nowMs = Date.now()
 
 function tickFiveHourTimers() {
   const nowMs = Date.now();
+  refreshStatus.tick(document, state.payload, refreshStatus.ui(resetRetryCount));
+  tickPillFreshness();
   let nbExpired = false;
+  let quotaResetExpired = false;
   document.querySelectorAll<HTMLElement>('[data-five-hour-reset]').forEach((el) => {
-    const text = formatFiveHourCountdown(el.dataset.fiveHourReset, nowMs);
+    const resetVal = el.dataset.fiveHourReset;
+    const text = formatFiveHourCountdown(resetVal, nowMs);
     const label = el.querySelector('.five-hour-timer-text');
     if (text === null) {
-      el.style.display = 'none';
-      if (el.dataset.nbReset === '1') nbExpired = true;
+      if (el.dataset.nbReset === '1') {
+        el.style.display = 'none';
+        nbExpired = true;
+      } else {
+        quotaResetExpired ||= el.dataset.resetExpired !== '1';
+        el.dataset.resetExpired = '1';
+        if (label) label.textContent = 'Reset due';
+      }
     } else if (label) {
       label.textContent = text;
     }
@@ -274,18 +301,33 @@ function tickFiveHourTimers() {
     state.payload = { ...state.payload, now: new Date(nowMs).toISOString() };
     render();
   }
+  if (quotaResetExpired || (state.payload && pendingResetSignature(state.payload, nowMs) !== activeResetKey)) {
+    if (state.payload) render();
+    syncCountdownTimer();
+    scheduleLiveRefresh();
+  }
 }
 
 function formatReservePct(n: number): string {
   return Number(n.toFixed(1)).toString();
 }
 
-function renderFiveHourTimer(resetAt: string | undefined): string {
-  const countdown = formatFiveHourCountdown(resetAt);
-  if (!countdown || !resetAt) {
+function renderFiveHourTimer(resetAt: string | undefined, nowMs = Date.now()): string {
+  if (!resetAt) {
     return `<span class="five-hour-timer is-empty">${CLOCK_SVG}<span>—</span></span>`;
   }
-  return `<span class="five-hour-timer" data-five-hour-reset="${escapeHtml(resetAt)}" title="5h limit resets in ${countdown}">${CLOCK_SVG}<span class="five-hour-timer-text">${countdown}</span></span>`;
+  const targetMs = Date.parse(resetAt);
+  if (!Number.isFinite(targetMs)) {
+    return `<span class="five-hour-timer is-empty">${CLOCK_SVG}<span>—</span></span>`;
+  }
+  if (targetMs <= nowMs) {
+    return '';
+  }
+  const countdown = formatFiveHourCountdown(resetAt, nowMs);
+  if (!countdown) {
+    return `<span class="five-hour-timer is-empty">${CLOCK_SVG}<span>—</span></span>`;
+  }
+  return `<span class="five-hour-timer" data-five-hour-reset="${escapeAttribute(new Date(targetMs).toISOString())}" title="5h limit resets in ${countdown}">${CLOCK_SVG}<span class="five-hour-timer-text">${countdown}</span></span>`;
 }
 
 function renderPoolCard(
@@ -296,13 +338,15 @@ function renderPoolCard(
   payload: StructuredGaugePayload,
 ): string {
   const isUsed = colorMode === 'used';
+  const nowMs = Date.now();
   const icon = id === 'gemini' ? GEMINI_ICON : CLAUDE_ICON;
   const displayName = id === 'gemini' ? 'Gemini' : 'Claude & GPT';
   const weekly = bucketStatus(pool, 'weekly', payload);
   const fiveHour = bucketStatus(pool, 'fiveHour', payload);
+  const ui = refreshStatus.ui(resetRetryCount);
 
   const hasTimeline = Boolean(timeline && pool.weeklyLeft !== null && !weekly.expired);
-  const hasWeeklyPct = pool.weeklyLeft !== null && !weekly.expired;
+  const hasWeeklyPct = pool.weeklyLeft !== null;
   const weeklyLeft =
     pool.weeklyLeft === null ? 0 : Math.max(0, Math.min(100, Math.round(pool.weeklyLeft)));
   const weeklyPct = isUsed ? 100 - weeklyLeft : weeklyLeft;
@@ -467,7 +511,7 @@ function renderPoolCard(
         <div class="week-bar-fill ${weeklyColorClass}" style="clip-path: inset(0 ${100 - resStart}% 0 ${usedBoundary}% round 9999px);"></div>
         ${weeklyReserveHtml}
       `;
-    const statusText = weeklyLeft >= 100 ? 'Ready · starts on first use' : 'Reset time unavailable';
+    const statusText = weekly.expired ? 'Before reset' : weeklyLeft >= 100 ? 'Ready · starts on first use' : 'Reset time unavailable';
     const badgeClass = weeklyLeft >= 100 ? 'positive' : 'negative';
     const badgeText = weeklyLeft >= 100 ? 'Full' : weekly.label;
     const reserveBadgeHtml = reservePct > 0
@@ -488,7 +532,7 @@ function renderPoolCard(
       </div>
     `;
   } else {
-    const statusText = weekly.expired ? 'Reset passed · Refresh to sync' : 'Weekly quota unavailable';
+    const statusText = 'Weekly quota unavailable';
     weeklySectionHtml = `
       <div class="week-bar-wrap">
         <div class="week-bar-track"></div>
@@ -502,7 +546,7 @@ function renderPoolCard(
   }
 
   return `
-    <article class="pool-card">
+    <article class="pool-card${weekly.expired ? ' is-reset-due' : ''}">
       <div class="pool-header">
         <div class="pool-identity">
           <div class="avatar-ring ${id}">
@@ -519,9 +563,11 @@ function renderPoolCard(
                     ? `<div class="five-hour-track is-exhausted"></div>
                        <span class="five-hour-pct is-muted">—</span>
                        <span class="five-hour-timer is-empty">${CLOCK_SVG}<span>—</span></span>`
-                    : `<div class="five-hour-track">${fiveHourBarsHtml}</div>
+                    : `<div class="five-hour-track${fiveHour.expired ? ' is-reset-due' : ''}">${fiveHourBarsHtml}</div>
                        <span class="five-hour-pct${fiveHourCritical ? ' is-critical' : ''}">${fiveHourPct}%</span>
-                       ${renderFiveHourTimer(fiveHourLeft >= 100 ? undefined : pool.fiveHourResetAt)}`
+                       ${renderBucketQualifier(pool, 'fiveHour', payload, ui, colorMode)}
+                       ${renderFiveHourTimer(fiveHourLeft >= 100 || fiveHour.expired ? undefined : pool.fiveHourResetAt, nowMs)}
+                       ${renderResetStatus(pool, 'fiveHour', payload, ui)}`
               }
             </div>
           </div>
@@ -529,10 +575,12 @@ function renderPoolCard(
         <button type="button" class="pool-weekly-stat" data-toggle-mode title="Click to toggle Remain / Used" aria-label="Click to toggle Remain / Used">
           <span class="weekly-pct-num${weeklyCritical ? ' is-critical' : ''}">${pool.weeklyLeft === null ? '—' : `${weeklyPct}%`}</span>
           <span class="weekly-pct-unit">${pool.weeklyLeft === null ? 'n/a' : (isUsed ? 'used' : 'left')}</span>
+          ${renderBucketQualifier(pool, 'weekly', payload, ui, colorMode)}
         </button>
       </div>
 
       ${weeklySectionHtml}
+      ${renderResetStatus(pool, 'weekly', payload, ui)}
       ${id === 'gemini' && payload.config?.showNanoBanana !== false ? renderNanoBananaFooter(payload.nanoBanana, Date.parse(payload.now) || Date.now(), { showCalls: false }) : ''}
     </article>
   `;
@@ -557,8 +605,8 @@ function renderDedicatedPool(
   return `
     <div class="dedicated-row">
       <div class="dedicated-name">${name}</div>
-      <div>Weekly ${format(pool.weeklyLeft)}${escapeHtml(reset)}${pool.weeklyLeft === null ? '' : ` · ${weeklyStatus.label}`}</div>
-      <div>5h ${format(pool.fiveHourLeft)}${pool.fiveHourLeft === null ? '' : ` · ${fiveHourStatus.label}`}</div>
+      <div>Weekly ${format(pool.weeklyLeft)}${escapeHtml(reset)}${renderBucketQualifier(pool, 'weekly', payload, refreshStatus.ui(resetRetryCount), colorMode)}${renderResetStatus(pool, 'weekly', payload, refreshStatus.ui(resetRetryCount))}</div>
+      <div>5h ${format(pool.fiveHourLeft)}${renderBucketQualifier(pool, 'fiveHour', payload, refreshStatus.ui(resetRetryCount), colorMode)}${renderResetStatus(pool, 'fiveHour', payload, refreshStatus.ui(resetRetryCount))}</div>
     </div>
   `;
 }
@@ -579,6 +627,117 @@ const GRIP_SVG =
 let lastWindowSize: { width: number; height: number; expanded: boolean } | null = null;
 let refreshInFlight = false;
 let contextPollInFlight = false;
+let widgetActive = true;
+let lastDataFingerprint = '';
+let lastActivityMs = Date.now();
+let countdownInterval: number | null = null;
+let contextPollInterval: number | null = null;
+let liveRefreshTimer: number | null = null;
+let activeResetKey = '';
+let resetRetryCount = 0;
+let requestGeneration = 0;
+let configSavesInFlight = 0;
+const refreshStatus = new RefreshStatus();
+
+function syncResetRetryState(currentPayload: StructuredGaugePayload | null, nowMs: number): string {
+  const key = currentPayload ? pendingResetSignature(currentPayload, nowMs) : '';
+  if (key !== activeResetKey) {
+    activeResetKey = key;
+    resetRetryCount = 0;
+  }
+  return key;
+}
+
+function syncCountdownTimer() {
+  const needsTick =
+    widgetActive &&
+    !document.hidden &&
+    (state.payload !== null || refreshStatus.checking || refreshStatus.errorPending);
+  if (needsTick && countdownInterval === null) {
+    countdownInterval = window.setInterval(tickFiveHourTimers, 1_000);
+  } else if (!needsTick && countdownInterval !== null) {
+    window.clearInterval(countdownInterval);
+    countdownInterval = null;
+  }
+}
+
+function stopLiveRefreshTimer() {
+  if (liveRefreshTimer !== null) {
+    window.clearTimeout(liveRefreshTimer);
+    liveRefreshTimer = null;
+  }
+}
+
+function scheduleLiveRefresh() {
+  stopLiveRefreshTimer();
+  if (refreshInFlight) return;
+  const nowMs = Date.now();
+  const pendingKey = syncResetRetryState(state.payload, nowMs);
+  const resetPending = pendingKey !== '' && resetRetryCount < RESET_RETRY_DELAYS_MS.length;
+  const errorPending = refreshStatus.errorPending && refreshStatus.errorRetryCount < ERROR_RETRY_DELAYS_MS.length;
+  let delay = nextLiveRefreshDelayMs({
+    hidden: document.hidden,
+    paused: !widgetActive,
+    idleMs: nowMs - lastActivityMs,
+    nextResetAtMs: state.payload ? earliestFutureResetMs(state.payload, nowMs) : null,
+    nowMs,
+    resetPending: pendingKey !== '',
+    resetRetryCount,
+    errorPending: refreshStatus.errorPending,
+    errorRetryCount: refreshStatus.errorRetryCount,
+  });
+  if (delay <= 0) {
+    refreshStatus.nextCheckAtMs = 0;
+    return;
+  }
+  delay = refreshStatus.schedule(delay, resetPending ? 'reset' : errorPending ? 'error' : 'normal', nowMs);
+  refreshStatus.tick(document, state.payload, refreshStatus.ui(resetRetryCount));
+  liveRefreshTimer = window.setTimeout(() => {
+    liveRefreshTimer = null;
+    if (widgetActive && !document.hidden) {
+      if (!refreshInFlight) {
+        if (refreshStatus.retryKind === 'reset') {
+          resetRetryCount += 1;
+          void refresh(false, false);
+        } else {
+          if (refreshStatus.retryKind === 'error') refreshStatus.errorRetryCount += 1;
+          void refresh(false, refreshStatus.retryKind === 'normal');
+        }
+      }
+    } else {
+      scheduleLiveRefresh();
+    }
+  }, delay);
+}
+
+function syncContextPollTimer() {
+  const shouldPoll = widgetActive && !document.hidden;
+  if (shouldPoll && contextPollInterval === null) {
+    contextPollInterval = window.setInterval(() => {
+      void pollContext();
+    }, CONTEXT_POLL_MS);
+  } else if (!shouldPoll && contextPollInterval !== null) {
+    window.clearInterval(contextPollInterval);
+    contextPollInterval = null;
+  }
+}
+
+function setWidgetActive(active: boolean) {
+  if (widgetActive === active) return;
+  widgetActive = active;
+  syncCountdownTimer();
+  syncContextPollTimer();
+  if (!active || document.hidden) {
+    stopLiveRefreshTimer();
+  } else {
+    lastActivityMs = Date.now();
+    resetRetryCount = 0;
+    refreshStatus.resetRetries();
+    lastDataFingerprint = '';
+    void refresh(false, true);
+    scheduleLiveRefresh();
+  }
+}
 
 function requestWindowSize(width: number, height: number, expanded: boolean) {
   if (
@@ -606,6 +765,30 @@ function syncWindowSize() {
     const height = Math.max(140, Math.min(900, Math.ceil(shell.getBoundingClientRect().height)));
     requestWindowSize(EXPANDED_WIDTH, height, true);
   });
+}
+
+function pillFreshness() {
+  const win = state.pillWindow === '5h' ? 'fiveHour' : 'weekly';
+  const payload = state.payload;
+  const nowMs = Date.now();
+  const stale = payload && (['gemini', 'claude'] as const).some((id) => {
+    const pool = payload.pools[id];
+    const captured = bucketCapturedMs(pool, win);
+    return (win === 'weekly' ? pool.weeklyLeft : pool.fiveHourLeft) === null ||
+      !(captured > 0 && captured <= nowMs && nowMs - captured < DEFAULT_FRESHNESS_GUARD_MS) ||
+      bucketView(pool, win, payload, {}, nowMs).expired;
+  });
+  const phase = refreshStatus.checking ? 'checking' : refreshStatus.errorPending ? 'error' : stale || !state.payload ? 'stale' : 'ok';
+  return { phase, glyph: phase === 'checking' ? '◌' : phase === 'error' ? '!' : phase === 'stale' ? '◷' : '•' };
+}
+
+function tickPillFreshness() {
+  const el = document.getElementById('pill-freshness');
+  if (!el) return;
+  const { phase, glyph } = pillFreshness();
+  el.className = `pill-freshness is-${phase}`;
+  el.textContent = glyph;
+  el.title = `${refreshStatus.text(state.payload)}\n${refreshStatus.detail(state.payload)}`;
 }
 
 function render() {
@@ -656,6 +839,8 @@ function render() {
       </button>
       <div class="pill-actions">
         <button class="pill-win-btn" id="pill-window-btn" title="Pill limit: ${state.pillWindow === '5h' ? '5h' : 'Weekly'} (click to switch)">${winLabel}</button>
+        <span id="pill-freshness" class="pill-freshness"></span>
+        <button class="icon-btn pill-refresh-btn${refreshInFlight ? ' spinning' : ''}" id="pill-refresh-btn" title="Refresh quota" aria-label="Refresh quota" aria-busy="${refreshInFlight && refreshStatus.manual}"${refreshInFlight && refreshStatus.manual ? ' disabled' : ''}>${REFRESH_SVG}</button>
         <button class="icon-btn close-btn" id="close-btn" title="Close">${CLOSE_SVG}</button>
       </div>
     `;
@@ -688,10 +873,7 @@ function render() {
       const contextCardHtml = renderContextCard(state.payload.context, {
         detailsOpen: state.contextDetailsOpen,
       });
-      const errorNote = state.error
-        ? `<div class="status-message is-error">${escapeHtml(state.error)}</div>`
-        : '';
-      bodyHtml = `<div class="cards-stack">${errorNote}${contextCardHtml}${geminiCard}${claudeCard}${dedicatedHtml}</div>`;
+      bodyHtml = `<div class="cards-stack">${contextCardHtml}${geminiCard}${claudeCard}${dedicatedHtml}</div>`;
     }
 
     const workDays = state.payload?.config.workDays ?? [1, 2, 3, 4, 5];
@@ -749,7 +931,7 @@ function render() {
           </div>
         </div>
         <div class="header-controls">
-          <button class="icon-btn${state.loading ? ' spinning' : ''}" id="refresh-btn" title="Refresh">${REFRESH_SVG}</button>
+          <button class="icon-btn${refreshInFlight ? ' spinning' : ''}" id="refresh-btn" title="Refresh" aria-busy="${refreshInFlight && refreshStatus.manual}"${refreshInFlight && refreshStatus.manual ? ' disabled' : ''}>${REFRESH_SVG}</button>
           <button class="icon-btn${state.settingsOpen ? ' active' : ''}" id="settings-btn" title="Settings">${GEAR_SVG}</button>
           <button class="pin-mode-btn ${state.pinMode === 'antigravity' ? 'is-antigravity' : 'is-all'}" id="pin-btn" title="${
             state.pinMode === 'antigravity'
@@ -759,6 +941,7 @@ function render() {
           <button class="icon-btn close-btn" id="close-btn" title="Close">${CLOSE_SVG}</button>
         </div>
       </header>
+      <div class="freshness-row">${refreshStatus.render(state.payload)}</div>
       ${settingsDrawerHtml}
       ${bodyHtml}
     `;
@@ -766,6 +949,8 @@ function render() {
 
   bindEvents();
   syncWindowSize();
+  syncCountdownTimer();
+  tickPillFreshness();
 }
 
 function bindEvents() {
@@ -780,34 +965,49 @@ function bindEvents() {
 
   document.getElementById('pill-toggle-btn')?.addEventListener('click', () => {
     clearPillHoverTimers();
+    lastActivityMs = Date.now();
+    lastDataFingerprint = '';
     state.pillCompact = false;
     state.expanded = true;
     render();
+    scheduleLiveRefresh();
+    void pollContext();
   });
 
   document.getElementById('collapse-btn')?.addEventListener('click', () => {
     clearPillHoverTimers();
+    lastActivityMs = Date.now();
     pillHovered = false;
     state.pillCompact = false;
     state.expanded = false;
     render();
+    scheduleLiveRefresh();
     schedulePillCollapse();
   });
 
   document.getElementById('pill-window-btn')?.addEventListener('click', () => {
+    lastActivityMs = Date.now();
     state.pillWindow = state.pillWindow === '5h' ? 'weekly' : '5h';
     savePillWindow(state.pillWindow);
     render();
   });
 
   document.getElementById('settings-btn')?.addEventListener('click', () => {
+    lastActivityMs = Date.now();
     state.settingsOpen = !state.settingsOpen;
     render();
+    scheduleLiveRefresh();
   });
 
   document.getElementById('refresh-btn')?.addEventListener('click', () => {
-    void refresh(true);
+    void refresh(true, false);
   });
+  document.getElementById('pill-refresh-btn')?.addEventListener('click', () => {
+    void refresh(true, false);
+  });
+  document.querySelectorAll('[data-retry-now]').forEach((btn) => btn.addEventListener('click', () => {
+    void refresh(true, false);
+  }));
 
   document.getElementById('pin-btn')?.addEventListener('click', () => {
     state.pinMode = state.pinMode === 'antigravity' ? 'all' : 'antigravity';
@@ -926,6 +1126,8 @@ function applyHostTheme(hostTheme?: HostThemeSnapshot | null): boolean {
 }
 
 async function saveConfigPatch(patch: Partial<UsageConfig>) {
+  const generation = ++requestGeneration;
+  configSavesInFlight += 1;
   if (patch.colorMode) {
     state.colorMode = patch.colorMode;
   }
@@ -938,21 +1140,26 @@ async function saveConfigPatch(patch: Partial<UsageConfig>) {
   render();
   try {
     const updated = await invokeTauri<StructuredGaugePayload>('save_usage_config', { patch });
-    if (updated && updated.timelines && updated.config) {
+    if (generation === requestGeneration && updated && updated.timelines && updated.config) {
       state.payload = updated;
       state.colorMode = updated.config.colorMode;
       applyHostTheme(updated.hostTheme);
       render();
     }
-  } catch {
-    // Keep optimistic UI state on transient save errors.
+  } catch (err) {
+    console.error('Failed to save usage config:', err);
+  } finally {
+    configSavesInFlight -= 1;
+    scheduleLiveRefresh();
   }
 }
 
 async function loadCached() {
+  if (state.payload || refreshInFlight) return;
+  const generation = ++requestGeneration;
   try {
     const payload = await invokeTauri<StructuredGaugePayload>('fetch_usage_payload', { cached: true });
-    if (!state.payload) {
+    if (generation === requestGeneration && !state.payload) {
       state.payload = payload;
       if (state.colorMode === null) {
         state.colorMode = payload.config.colorMode;
@@ -965,62 +1172,152 @@ async function loadCached() {
   }
 }
 
-async function refresh(manual: boolean) {
-  if (refreshInFlight) return;
+async function refresh(manual: boolean, useFreshnessGuard = false) {
+  if (refreshInFlight) {
+    if (manual) {
+      refreshStatus.acknowledge();
+      resetRetryCount = 0;
+      refreshStatus.resetRetries();
+      state.loading = true;
+      render();
+    }
+    return;
+  }
+  const generation = ++requestGeneration;
   refreshInFlight = true;
+  stopLiveRefreshTimer();
+  refreshStatus.begin(state.payload, manual);
 
   if (manual || !state.payload) {
+    if (manual) {
+      lastActivityMs = Date.now();
+      resetRetryCount = 0;
+      refreshStatus.resetRetries();
+    }
     state.loading = true;
-    render();
   }
+  render();
+  const slowTimer = window.setTimeout(() => {
+    refreshStatus.tick(document, state.payload, refreshStatus.ui(resetRetryCount));
+    tickPillFreshness();
+  }, 1_201);
 
   try {
-    const payload = await invokeTauri<StructuredGaugePayload>('fetch_usage_payload', { cached: false });
+    const fp = await invokeTauri<string>('get_data_fingerprint', { expanded: state.expanded });
+    const args: Record<string, unknown> = { cached: false };
+    if (useFreshnessGuard) args.minAgeMs = DEFAULT_FRESHNESS_GUARD_MS;
+    const payload = await invokeTauri<StructuredGaugePayload>('fetch_usage_payload', args);
+    if (generation !== requestGeneration) return;
+    if (!payload?.config || !payload.timelines) throw new Error('Invalid usage response');
+    refreshStatus.accept(state.payload, payload);
     state.payload = payload;
-    if (state.colorMode === null) {
+    if (!configSavesInFlight) {
       state.colorMode = payload.config.colorMode;
     }
     applyHostTheme(payload.hostTheme);
-    state.error = null;
+    state.error = refreshStatus.error || null;
+    // A write during the live fetch remains visible to the next cached poll.
+    lastDataFingerprint = fp;
   } catch (err) {
-    state.error = err instanceof Error ? err.message : String(err);
+    if (generation === requestGeneration) {
+      refreshStatus.fail(err);
+      state.error = refreshStatus.error;
+    }
   } finally {
+    window.clearTimeout(slowTimer);
     refreshInFlight = false;
+    refreshStatus.finish();
     state.loading = false;
     render();
+    scheduleLiveRefresh();
   }
 }
 
 async function pollContext() {
-  if (document.hidden || refreshInFlight || contextPollInFlight || !state.payload) {
+  if (!widgetActive || document.hidden || refreshInFlight || configSavesInFlight || contextPollInFlight || !state.payload) {
     return;
   }
   contextPollInFlight = true;
+  const generation = ++requestGeneration;
   try {
-    const fresh = await invokeTauri<StructuredGaugePayload>('fetch_usage_payload', { cached: true });
-    if (!fresh) return;
-    if ('hostTheme' in fresh && applyHostTheme(fresh.hostTheme)) {
-      state.payload = { ...state.payload, hostTheme: fresh.hostTheme ?? null };
+    let fp = '';
+    try {
+      fp = await invokeTauri<string>('get_data_fingerprint', { expanded: state.expanded });
+    } catch {
+      fp = '';
     }
+    if (fp && fp === lastDataFingerprint) return;
+    const fresh = await invokeTauri<StructuredGaugePayload>('fetch_usage_payload', { cached: true });
+    if (!fresh?.config || !fresh.timelines || generation !== requestGeneration) return;
+    if (fp) lastDataFingerprint = fp;
+    if (!configSavesInFlight) state.colorMode = fresh.config.colorMode;
+    const themeChanged = 'hostTheme' in fresh && applyHostTheme(fresh.hostTheme);
+    const quotaChanged = fresh.timelines && fresh.config && quotaPayloadSignature(fresh) !== quotaPayloadSignature(state.payload);
     const contextChanged = state.expanded && 'context' in fresh && fresh.context?.etag !== state.payload.context?.etag;
     const nbChanged = 'nanoBanana' in fresh && fresh.nanoBanana?.etag !== state.payload.nanoBanana?.etag;
     const nbVisChanged = fresh.config?.showNanoBanana !== undefined &&
       fresh.config.showNanoBanana !== state.payload.config.showNanoBanana;
-    if (contextChanged || nbChanged || nbVisChanged) {
-      state.payload = {
-        ...state.payload,
-        ...(nbChanged && fresh.now ? { now: fresh.now } : {}),
-        ...(contextChanged ? { context: fresh.context ?? null } : {}),
-        ...(nbChanged ? { nanoBanana: fresh.nanoBanana ?? null } : {}),
-        ...(nbVisChanged ? { config: { ...state.payload.config, showNanoBanana: fresh.config.showNanoBanana } } : {}),
-      };
+    if (themeChanged || quotaChanged || contextChanged || nbChanged || nbVisChanged) {
+      if (quotaChanged || contextChanged || nbChanged) {
+        lastActivityMs = Date.now();
+      }
+      state.payload = quotaChanged
+        ? {
+            ...fresh,
+            hostTheme: 'hostTheme' in fresh ? (fresh.hostTheme ?? null) : state.payload.hostTheme,
+            context: state.expanded && 'context' in fresh ? (fresh.context ?? null) : state.payload.context,
+            nanoBanana: 'nanoBanana' in fresh ? (fresh.nanoBanana ?? null) : state.payload.nanoBanana,
+          }
+        : {
+            ...state.payload,
+            ...(themeChanged ? { hostTheme: fresh.hostTheme ?? null } : {}),
+            ...(nbChanged && fresh.now ? { now: fresh.now } : {}),
+            ...(contextChanged ? { context: fresh.context ?? null } : {}),
+            ...(nbChanged ? { nanoBanana: fresh.nanoBanana ?? null } : {}),
+            ...(nbVisChanged ? { config: { ...state.payload.config, showNanoBanana: fresh.config.showNanoBanana } } : {}),
+          };
       render();
+      if (quotaChanged) scheduleLiveRefresh();
     }
-  } catch {
-    // Ignore transient poll errors.
+  } catch (err) {
+    console.warn('Failed to poll usage state:', err);
   } finally {
     contextPollInFlight = false;
   }
+}
+
+async function bindLifecycleListeners() {
+  document.addEventListener('visibilitychange', () => {
+    syncCountdownTimer();
+    syncContextPollTimer();
+    if (document.hidden || !widgetActive) {
+      stopLiveRefreshTimer();
+    } else {
+      lastActivityMs = Date.now();
+      resetRetryCount = 0;
+      refreshStatus.resetRetries();
+      lastDataFingerprint = '';
+      void refresh(false, true);
+      scheduleLiveRefresh();
+    }
+  });
+  for (const event of ['pointerdown', 'pointermove', 'keydown'] as const) {
+    document.addEventListener(event, () => {
+      lastActivityMs = Date.now();
+      scheduleLiveRefresh();
+    }, { passive: true });
+  }
+  const w = window as unknown as TauriWindowGlobal;
+  let observedEvent = false;
+  await w.__TAURI__?.event?.listen?.<boolean>('widget-active', (event) => {
+    observedEvent = true;
+    setWidgetActive(Boolean(event.payload));
+  })?.catch((err) => console.warn('Failed to listen for widget activity:', err));
+  await invokeTauri<boolean>('get_widget_active')
+    .then((active) => {
+      if (!observedEvent && typeof active === 'boolean') setWidgetActive(active);
+    })
+    .catch((err) => console.warn('Failed to read widget activity:', err));
 }
 
 function bindPillHoverListeners() {
@@ -1052,11 +1349,10 @@ function bindPillHoverListeners() {
 bindPillHoverListeners();
 render();
 if (!state.expanded) schedulePillCollapse();
-void loadCached().then(() => refresh(false));
-setInterval(tickFiveHourTimers, 1_000);
-setInterval(() => {
-  void pollContext();
-}, CONTEXT_POLL_MS);
-setInterval(() => {
-  void refresh(false);
-}, AUTO_REFRESH_MS);
+void bindLifecycleListeners().then(async () => {
+  await loadCached();
+  if (widgetActive && !document.hidden) await refresh(false, true);
+  syncCountdownTimer();
+  syncContextPollTimer();
+  scheduleLiveRefresh();
+});

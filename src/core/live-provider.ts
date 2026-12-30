@@ -2,6 +2,7 @@ import path from 'node:path';
 import { createContextEngine } from './context-engine.js';
 import { readHostTheme } from './host-theme.js';
 import { createNanoBananaTracker, type NanoBananaTracker } from './nano-banana.js';
+import { isQuotaFresh } from './poll-scheduler.js';
 import { LocalSnapshotProvider } from './provider.js';
 import { BUCKET_FIELDS, isoTimestamp, POOL_IDS, QUOTA_WINDOWS, quotaPercent } from './quota-buckets.js';
 import { fetchQuota, resolveQuotaSource, type QuotaRefreshOptions } from './quota-source.js';
@@ -151,13 +152,21 @@ export class HybridLiveProvider extends LocalSnapshotProvider {
     return this.buildCachedPayload(now);
   }
 
-  async refreshFromLive(now = new Date()): Promise<StructuredGaugePayload> {
+  async refreshFromLive(
+    now = new Date(),
+    options?: { minAgeMs?: number },
+  ): Promise<StructuredGaugePayload> {
     const scope = this.readContextScope();
+    const minAgeMs = options?.minAgeMs ?? 0;
+    if (minAgeMs > 0 && isQuotaFresh(this.getPayload(now), now.getTime(), minAgeMs)) {
+      const nanoBanana = await this.readNanoBananaAsync(now, scope);
+      return { ...this.buildCachedPayload(now, { scope, nanoBanana }), refreshOutcome: 'fresh-skip' };
+    }
     const [patch, nanoBanana] = await Promise.all([
       fetchQuota({ ...this.liveOptions, now }),
       this.readNanoBananaAsync(now, scope),
     ]);
-    if (!patch) return this.buildCachedPayload(now, { scope, nanoBanana });
+    if (!patch) return { ...this.buildCachedPayload(now, { scope, nanoBanana }), refreshOutcome: 'failed' };
 
     this.updateSnapshot(patch, now);
     const payload = this.buildCachedPayload(now, { scope, nanoBanana });
@@ -181,13 +190,14 @@ export class HybridLiveProvider extends LocalSnapshotProvider {
       const windows = freshWindows(pool, patch.dedicatedPools?.find(({ id }) => id === pool.id));
       if (windows.length) freshBuckets[pool.id] = windows;
     }
-    if (!Object.keys(freshBuckets).length) return payload;
+    if (!Object.keys(freshBuckets).length) return { ...payload, refreshOutcome: 'failed' };
     const complete = POOL_IDS.every((id) => freshBuckets[id]?.length === QUOTA_WINDOWS.length) &&
       payload.dedicatedPools.every((pool) =>
         freshBuckets[pool.id]?.length === Object.keys(pool.bucketCapturedAt ?? {}).length);
     return {
       ...payload,
       source: complete ? 'live' : 'partial',
+      refreshOutcome: complete ? 'live' : 'partial',
       lastSyncedAt: now.toISOString(),
       freshBuckets,
       poolSources,

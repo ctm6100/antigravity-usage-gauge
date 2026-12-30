@@ -211,6 +211,7 @@ export interface StructuredGaugePayload {
   poolSources?: Record<PoolId, GaugeSource>;
   lastSyncedAt?: string;
   freshBuckets?: Partial<Record<PoolId | DedicatedPoolSnapshot['id'], QuotaWindow[]>>;
+  refreshOutcome?: 'live' | 'partial' | 'fresh-skip' | 'failed';
   context?: ContextSummary | null;
   nanoBanana?: NanoBananaStatus | null;
   hostTheme?: HostThemeSnapshot | null;

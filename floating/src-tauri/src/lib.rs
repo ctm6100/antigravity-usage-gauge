@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::Manager;
+use std::time::UNIX_EPOCH;
+use tauri::{Emitter, Manager};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PinMode {
@@ -109,6 +111,159 @@ struct AppState {
     pid_file: PathBuf,
     pin_mode: Arc<Mutex<PinMode>>,
     anchor: Mutex<WindowAnchorState>,
+    window_visible: Arc<AtomicBool>,
+    pause_flags: Arc<PauseFlags>,
+    last_emitted_active: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct PauseFlags {
+    system_asleep: AtomicBool,
+    screen_asleep: AtomicBool,
+    session_inactive: AtomicBool,
+}
+
+impl PauseFlags {
+    fn active(&self) -> bool {
+        !self.system_asleep.load(Ordering::Relaxed)
+            && !self.screen_asleep.load(Ordering::Relaxed)
+            && !self.session_inactive.load(Ordering::Relaxed)
+    }
+}
+
+fn file_stamp(path: &Path) -> String {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{mtime}:{}", meta.len())
+        }
+        Err(_) => "-".to_string(),
+    }
+}
+
+fn compute_data_fingerprint(data_dir: &Path, include_transcript: bool) -> String {
+    let mut parts = vec![
+        file_stamp(&data_dir.join("state.json")),
+        file_stamp(&data_dir.join("config.json")),
+        file_stamp(&data_dir.join("host-theme.json")),
+        file_stamp(&data_dir.join("active-conversation.json")),
+        file_stamp(&data_dir.join("nano-banana-state.json")),
+    ];
+
+    if include_transcript {
+        if !data_dir.join("active-conversation.json").exists() {
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| ".".to_string());
+            let gemini = PathBuf::from(&home).join(".gemini");
+            let mut dirs = vec![data_dir.to_path_buf(), gemini.join("antigravity")];
+            if let Ok(entries) = fs::read_dir(&gemini) {
+                dirs.extend(
+                    entries
+                        .filter_map(Result::ok)
+                        .map(|e| e.path())
+                        .filter(|dir| dir.join("brain").is_dir()),
+                );
+            }
+            if let Ok(host) = std::env::var("ANTIGRAVITY_EXECUTABLE_DATA_DIR") {
+                let host = PathBuf::from(host);
+                if let Some(dir) = host.ancestors().find(|dir| dir.join("brain").is_dir()) {
+                    dirs.push(dir.to_path_buf());
+                }
+            }
+            dirs.push(
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Antigravity")
+                    .join("User")
+                    .join("globalStorage"),
+            );
+            dirs.sort();
+            dirs.dedup();
+            for dir in dirs {
+                for name in [
+                    "app_storage.json",
+                    "antigravity_state.pbtxt",
+                    "state.vscdb",
+                    "state.vscdb-wal",
+                ] {
+                    parts.push(file_stamp(&dir.join(name)));
+                }
+                let conversations = dir.join("conversations");
+                parts.push(file_stamp(&conversations));
+                if let Ok(entries) = fs::read_dir(&conversations) {
+                    let mut paths: Vec<_> =
+                        entries.filter_map(Result::ok).map(|e| e.path()).collect();
+                    paths.sort();
+                    for path in paths {
+                        parts.push(format!("{}:{}", path.display(), file_stamp(&path)));
+                    }
+                }
+                let brain = dir.join("brain");
+                parts.push(file_stamp(&brain));
+                if let Ok(entries) = fs::read_dir(&brain) {
+                    let mut paths: Vec<_> =
+                        entries.filter_map(Result::ok).map(|e| e.path()).collect();
+                    paths.sort();
+                    for path in paths {
+                        let logs = path.join(".system_generated").join("logs");
+                        parts.push(file_stamp(&logs.join("transcript.jsonl")));
+                        parts.push(file_stamp(&logs.join("transcript_full.jsonl")));
+                    }
+                }
+            }
+        }
+        if let Ok(raw) = fs::read_to_string(data_dir.join("active-conversation.json")) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let conv_id = val
+                    .get("conversationId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(conv_id) = conv_id {
+                    let app_data_dir = val
+                        .get("appDataDir")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| {
+                            let home = std::env::var("HOME")
+                                .or_else(|_| std::env::var("USERPROFILE"))
+                                .unwrap_or_else(|_| ".".to_string());
+                            PathBuf::from(home).join(".gemini").join("antigravity")
+                        });
+                    let logs_dir = app_data_dir
+                        .join("brain")
+                        .join(conv_id)
+                        .join(".system_generated")
+                        .join("logs");
+                    parts.push(file_stamp(&logs_dir.join("transcript.jsonl")));
+                    parts.push(file_stamp(&logs_dir.join("transcript_full.jsonl")));
+                }
+            }
+        }
+    }
+
+    parts.join("|")
+}
+
+fn sync_widget_active(
+    app_handle: &tauri::AppHandle,
+    window_visible: &AtomicBool,
+    pause_flags: &PauseFlags,
+    last_emitted_active: &AtomicBool,
+) {
+    let active = window_visible.load(Ordering::Relaxed) && pause_flags.active();
+    if last_emitted_active.swap(active, Ordering::Relaxed) != active {
+        let _ = app_handle.emit("widget-active", active);
+    }
 }
 
 fn non_flag_value(value: &str) -> Option<PathBuf> {
@@ -284,9 +439,20 @@ fn run_usage_cli(
 }
 
 #[tauri::command]
+fn get_data_fingerprint(state: tauri::State<'_, AppState>, expanded: Option<bool>) -> String {
+    compute_data_fingerprint(&state.data_dir, expanded.unwrap_or(false))
+}
+
+#[tauri::command]
+fn get_widget_active(state: tauri::State<'_, AppState>) -> bool {
+    state.window_visible.load(Ordering::Relaxed) && state.pause_flags.active()
+}
+
+#[tauri::command]
 async fn fetch_usage_payload(
     state: tauri::State<'_, AppState>,
     cached: Option<bool>,
+    min_age_ms: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     let repo_root = state
         .repo_root
@@ -295,6 +461,8 @@ async fn fetch_usage_payload(
     let data_dir = state.data_dir.clone();
     let extra_args = if cached.unwrap_or(false) {
         vec!["--cached".to_string()]
+    } else if let Some(ms) = min_age_ms.filter(|&ms| ms > 0) {
+        vec![format!("--min-age-ms={ms}")]
     } else {
         Vec::new()
     };
@@ -419,7 +587,11 @@ fn is_antigravity_or_self_active() -> bool {
         }
     }
     if let Some(name) = frontmost.localizedName() {
-        if name.to_string().to_ascii_lowercase().contains("antigravity") {
+        if name
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("antigravity")
+        {
             return true;
         }
     }
@@ -427,11 +599,19 @@ fn is_antigravity_or_self_active() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_pin_visibility(app_handle: &tauri::AppHandle, pin_mode: PinMode) {
+fn apply_pin_visibility(
+    app_handle: &tauri::AppHandle,
+    pin_mode: PinMode,
+    window_visible: &AtomicBool,
+    pause_flags: &PauseFlags,
+    last_emitted_active: &AtomicBool,
+) {
     let should_show = match pin_mode {
         PinMode::All => true,
         PinMode::Antigravity => is_antigravity_or_self_active(),
     };
+    window_visible.store(should_show, Ordering::Relaxed);
+    sync_widget_active(app_handle, window_visible, pause_flags, last_emitted_active);
     let handle = app_handle.clone();
     let _ = app_handle.run_on_main_thread(move || {
         if let Some(window) = handle.get_webview_window("main") {
@@ -445,30 +625,102 @@ fn apply_pin_visibility(app_handle: &tauri::AppHandle, pin_mode: PinMode) {
 }
 
 #[cfg(target_os = "macos")]
-fn setup_antigravity_only_observer(app_handle: tauri::AppHandle, pin_mode: Arc<Mutex<PinMode>>) {
-    use std::ptr::NonNull;
-    use objc2_app_kit::{NSWorkspace, NSWorkspaceDidActivateApplicationNotification};
+fn setup_macos_lifecycle_observers(
+    app_handle: tauri::AppHandle,
+    pin_mode: Arc<Mutex<PinMode>>,
+    window_visible: Arc<AtomicBool>,
+    pause_flags: Arc<PauseFlags>,
+    last_emitted_active: Arc<AtomicBool>,
+) {
+    use objc2_app_kit::{
+        NSWorkspace, NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidWakeNotification,
+        NSWorkspaceScreensDidSleepNotification, NSWorkspaceScreensDidWakeNotification,
+        NSWorkspaceSessionDidBecomeActiveNotification,
+        NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceWillSleepNotification,
+    };
     use objc2_foundation::NSNotification;
+    use std::ptr::NonNull;
 
     let workspace = NSWorkspace::sharedWorkspace();
     let center = workspace.notificationCenter();
-    let block = block2::RcBlock::new(move |_notif: NonNull<NSNotification>| {
-        let mode = *pin_mode.lock().unwrap_or_else(|e| e.into_inner());
-        apply_pin_visibility(&app_handle, mode);
-    });
-    let observer = unsafe {
-        center.addObserverForName_object_queue_usingBlock(
-            Some(NSWorkspaceDidActivateApplicationNotification),
-            None,
-            None,
-            &block,
-        )
-    };
-    std::mem::forget(observer);
+
+    {
+        let app = app_handle.clone();
+        let mode_ref = Arc::clone(&pin_mode);
+        let vis_ref = Arc::clone(&window_visible);
+        let paused_ref = Arc::clone(&pause_flags);
+        let emit_ref = Arc::clone(&last_emitted_active);
+        let block = block2::RcBlock::new(move |_notif: NonNull<NSNotification>| {
+            let mode = *mode_ref.lock().unwrap_or_else(|e| e.into_inner());
+            apply_pin_visibility(&app, mode, &vis_ref, &paused_ref, &emit_ref);
+        });
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidActivateApplicationNotification),
+                None,
+                None,
+                &block,
+            )
+        };
+        std::mem::forget(observer);
+    }
+
+    let pause_notifications = [
+        (unsafe { NSWorkspaceWillSleepNotification }, 0),
+        (unsafe { NSWorkspaceScreensDidSleepNotification }, 1),
+        (unsafe { NSWorkspaceSessionDidResignActiveNotification }, 2),
+    ];
+    for (name, flag) in pause_notifications {
+        let app = app_handle.clone();
+        let vis_ref = Arc::clone(&window_visible);
+        let paused_ref = Arc::clone(&pause_flags);
+        let emit_ref = Arc::clone(&last_emitted_active);
+        let block = block2::RcBlock::new(move |_notif: NonNull<NSNotification>| {
+            let target = match flag {
+                0 => &paused_ref.system_asleep,
+                1 => &paused_ref.screen_asleep,
+                _ => &paused_ref.session_inactive,
+            };
+            target.store(true, Ordering::Relaxed);
+            sync_widget_active(&app, &vis_ref, &paused_ref, &emit_ref);
+        });
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+        };
+        std::mem::forget(observer);
+    }
+
+    let resume_notifications = [
+        (unsafe { NSWorkspaceDidWakeNotification }, 0),
+        (unsafe { NSWorkspaceScreensDidWakeNotification }, 1),
+        (unsafe { NSWorkspaceSessionDidBecomeActiveNotification }, 2),
+    ];
+    for (name, flag) in resume_notifications {
+        let app = app_handle.clone();
+        let mode_ref = Arc::clone(&pin_mode);
+        let vis_ref = Arc::clone(&window_visible);
+        let paused_ref = Arc::clone(&pause_flags);
+        let emit_ref = Arc::clone(&last_emitted_active);
+        let block = block2::RcBlock::new(move |_notif: NonNull<NSNotification>| {
+            let target = match flag {
+                0 => &paused_ref.system_asleep,
+                1 => &paused_ref.screen_asleep,
+                _ => &paused_ref.session_inactive,
+            };
+            target.store(false, Ordering::Relaxed);
+            let mode = *mode_ref.lock().unwrap_or_else(|e| e.into_inner());
+            apply_pin_visibility(&app, mode, &vis_ref, &paused_ref, &emit_ref);
+        });
+        let observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+        };
+        std::mem::forget(observer);
+    }
 }
 
 #[tauri::command]
 fn set_pin_mode(
+    app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     mode: String,
@@ -478,6 +730,13 @@ fn set_pin_mode(
     *state.pin_mode.lock().unwrap_or_else(|e| e.into_inner()) = next;
     window.set_always_on_top(true).map_err(|e| e.to_string())?;
     if next == PinMode::All {
+        state.window_visible.store(true, Ordering::Relaxed);
+        sync_widget_active(
+            &app,
+            &state.window_visible,
+            &state.pause_flags,
+            &state.last_emitted_active,
+        );
         show_floating_window(&window);
     }
     Ok(next.as_str().to_string())
@@ -485,6 +744,7 @@ fn set_pin_mode(
 
 #[tauri::command]
 fn set_always_on_top(
+    app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     state: tauri::State<'_, AppState>,
     enabled: bool,
@@ -492,6 +752,13 @@ fn set_always_on_top(
     if enabled {
         *state.pin_mode.lock().unwrap_or_else(|e| e.into_inner()) = PinMode::All;
         window.set_always_on_top(true).map_err(|e| e.to_string())?;
+        state.window_visible.store(true, Ordering::Relaxed);
+        sync_widget_active(
+            &app,
+            &state.window_visible,
+            &state.pause_flags,
+            &state.last_emitted_active,
+        );
         show_floating_window(&window);
     } else {
         window.set_always_on_top(false).map_err(|e| e.to_string())?;
@@ -517,6 +784,9 @@ pub fn run() {
     let repo_root = resolve_repo_root();
     let pid_file = data_dir.join("floating.pid");
     let pin_mode = Arc::new(Mutex::new(PinMode::Antigravity));
+    let window_visible = Arc::new(AtomicBool::new(true));
+    let pause_flags = Arc::new(PauseFlags::default());
+    let last_emitted_active = Arc::new(AtomicBool::new(true));
 
     let state = AppState {
         data_dir,
@@ -524,6 +794,9 @@ pub fn run() {
         pid_file,
         pin_mode: Arc::clone(&pin_mode),
         anchor: Mutex::new(WindowAnchorState::default()),
+        window_visible: Arc::clone(&window_visible),
+        pause_flags: Arc::clone(&pause_flags),
+        last_emitted_active: Arc::clone(&last_emitted_active),
     };
 
     let app = tauri::Builder::default()
@@ -532,7 +805,13 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             {
                 let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-                setup_antigravity_only_observer(app.handle().clone(), Arc::clone(&pin_mode));
+                setup_macos_lifecycle_observers(
+                    app.handle().clone(),
+                    Arc::clone(&pin_mode),
+                    Arc::clone(&window_visible),
+                    Arc::clone(&pause_flags),
+                    Arc::clone(&last_emitted_active),
+                );
             }
             let state = app.state::<AppState>();
             write_pid_file(&state.pid_file);
@@ -548,6 +827,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_data_fingerprint,
+            get_widget_active,
             fetch_usage_payload,
             save_usage_config,
             set_widget_size,
@@ -571,6 +852,21 @@ pub fn run() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn display_wake_does_not_resume_an_inactive_session() {
+        let flags = PauseFlags::default();
+        assert!(flags.active());
+        flags.screen_asleep.store(true, Ordering::Relaxed);
+        flags.session_inactive.store(true, Ordering::Relaxed);
+        flags.screen_asleep.store(false, Ordering::Relaxed);
+        assert!(!flags.active());
+        flags.system_asleep.store(true, Ordering::Relaxed);
+        flags.session_inactive.store(false, Ordering::Relaxed);
+        assert!(!flags.active());
+        flags.system_asleep.store(false, Ordering::Relaxed);
+        assert!(flags.active());
+    }
+
     const WORK_AREA: RectI32 = RectI32 {
         x: 0,
         y: 30,
@@ -586,8 +882,14 @@ mod tests {
             w: 348,
             h: 48,
         };
-        let (expanded, anchor) =
-            compute_widget_rect(pill, 368, 420, WORK_AREA, WindowAnchorState::default(), true);
+        let (expanded, anchor) = compute_widget_rect(
+            pill,
+            368,
+            420,
+            WORK_AREA,
+            WindowAnchorState::default(),
+            true,
+        );
         assert!(anchor.expanded);
         assert!(anchor.expand_upward);
         assert_eq!(expanded.y + expanded.h, pill.y + pill.h);
@@ -615,8 +917,14 @@ mod tests {
             w: 348,
             h: 48,
         };
-        let (expanded, anchor) =
-            compute_widget_rect(pill, 368, 400, WORK_AREA, WindowAnchorState::default(), true);
+        let (expanded, anchor) = compute_widget_rect(
+            pill,
+            368,
+            400,
+            WORK_AREA,
+            WindowAnchorState::default(),
+            true,
+        );
         assert!(anchor.expanded);
         assert!(!anchor.expand_upward);
         assert_eq!(expanded.y, pill.y);
@@ -631,9 +939,83 @@ mod tests {
             w: 348,
             h: 48,
         };
-        let (expanded, anchor) =
-            compute_widget_rect(pill, 368, 400, WORK_AREA, WindowAnchorState::default(), true);
+        let (expanded, anchor) = compute_widget_rect(
+            pill,
+            368,
+            400,
+            WORK_AREA,
+            WindowAnchorState::default(),
+            true,
+        );
         assert!(anchor.expand_upward);
         assert_eq!(expanded.x + expanded.w, WORK_AREA.x + WORK_AREA.w);
+    }
+
+    #[test]
+    fn data_fingerprint_changes_on_state_and_transcript_updates() {
+        let base = std::env::temp_dir().join(format!(
+            "agy-fp-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = base.join("data");
+        let app_data_dir = base.join("app");
+        let logs_dir = app_data_dir
+            .join("brain")
+            .join("conv-1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let state_path = data_dir.join("state.json");
+        let active_path = data_dir.join("active-conversation.json");
+        let transcript_path = logs_dir.join("transcript.jsonl");
+        fs::write(&state_path, "{\"v\":1}").unwrap();
+        fs::write(
+            &active_path,
+            serde_json::json!({
+                "conversationId": "conv-1",
+                "appDataDir": app_data_dir.display().to_string()
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&transcript_path, "line1\n").unwrap();
+
+        let fp_collapsed_1 = compute_data_fingerprint(&data_dir, false);
+        let fp_collapsed_2 = compute_data_fingerprint(&data_dir, false);
+        assert_eq!(fp_collapsed_1, fp_collapsed_2);
+
+        let fp_expanded_1 = compute_data_fingerprint(&data_dir, true);
+        assert_ne!(fp_collapsed_1, fp_expanded_1);
+
+        // Transcript change should affect expanded fingerprint only.
+        fs::write(&transcript_path, "line1\nline2-longer\n").unwrap();
+        assert_eq!(compute_data_fingerprint(&data_dir, false), fp_collapsed_1);
+        assert_ne!(compute_data_fingerprint(&data_dir, true), fp_expanded_1);
+
+        // state.json change should affect both.
+        fs::write(&state_path, "{\"v\":12345}").unwrap();
+        assert_ne!(compute_data_fingerprint(&data_dir, false), fp_collapsed_1);
+
+        fs::remove_file(&active_path).unwrap();
+        let fallback_fp = compute_data_fingerprint(&data_dir, true);
+        fs::write(
+            data_dir.join("app_storage.json"),
+            "{\"conversation\":\"next\"}",
+        )
+        .unwrap();
+        assert_ne!(compute_data_fingerprint(&data_dir, true), fallback_fp);
+        let fallback_fp = compute_data_fingerprint(&data_dir, true);
+        let conversations = data_dir.join("conversations");
+        fs::create_dir_all(&conversations).unwrap();
+        fs::write(conversations.join("conv.db-wal"), "new state").unwrap();
+        assert_ne!(compute_data_fingerprint(&data_dir, true), fallback_fp);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

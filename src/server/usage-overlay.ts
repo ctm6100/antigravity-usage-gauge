@@ -2,6 +2,12 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { HybridLiveProvider } from '../core/live-provider.js';
+import {
+  DEFAULT_FRESHNESS_GUARD_MS,
+  RESET_RETRY_DELAYS_MS,
+  nextOverlayPollDelayMs,
+  pendingResetSignature,
+} from '../core/poll-scheduler.js';
 
 interface Target {
   type?: unknown;
@@ -130,6 +136,8 @@ interface ConnectedTarget {
   session: CdpSession;
   revision: number;
   lastRefresh: number;
+  resetKey: string;
+  resetRetries: number;
 }
 
 export async function startUsageOverlay(provider: HybridLiveProvider, overlayPath: string): Promise<() => void> {
@@ -154,6 +162,8 @@ export async function startUsageOverlay(provider: HybridLiveProvider, overlayPat
   const tick = async () => {
     if (busy || stopped) return;
     busy = true;
+    let hasDebugPort = false;
+    let anyOpen = false;
     try {
       const port = await findDebugPort();
       if (!port) {
@@ -161,6 +171,7 @@ export async function startUsageOverlay(provider: HybridLiveProvider, overlayPat
         report('View Usage overlay waiting for Antigravity debugging to be enabled');
         return;
       }
+      hasDebugPort = true;
       const response = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000), redirect: 'error' });
       if (!response.ok) throw new Error(`Debugger target list returned HTTP ${response.status}`);
       const raw: unknown = await response.json();
@@ -184,7 +195,7 @@ export async function startUsageOverlay(provider: HybridLiveProvider, overlayPat
           if (!connection) {
             const session = await CdpSession.connect(url);
             if (stopped) { session.close(); break; }
-            connection = { session, revision: -1, lastRefresh: 0 };
+            connection = { session, revision: -1, lastRefresh: 0, resetKey: '', resetRetries: 0 };
             sessions.set(url, connection);
             initializeCache = true;
           }
@@ -195,16 +206,41 @@ export async function startUsageOverlay(provider: HybridLiveProvider, overlayPat
             initializeCache = true;
           }
           if (!state || typeof state.revision !== 'number' || !Number.isSafeInteger(state.revision)) throw new Error('Overlay did not initialize');
+          if (state.open === true) anyOpen = true;
+          let cachedPayload: ReturnType<HybridLiveProvider['getCachedPayload']> | null = null;
           if (initializeCache || (state.open === true && state.revision !== connection.revision)) {
-            const cached = provider.getCachedPayload();
-            await connection.session.evaluate(`window.__agyUsageGaugeOverlay?.update(${JSON.stringify(cached)})`);
+            cachedPayload = provider.getCachedPayload();
+            await connection.session.evaluate(`window.__agyUsageGaugeOverlay?.update(${JSON.stringify(cachedPayload)})`);
           }
           report('View Usage overlay connected');
-          if (state.open === true && (state.revision !== connection.revision || Date.now() - connection.lastRefresh >= 60_000)) {
-            const payload = await provider.refreshFromLive();
-            await connection.session.evaluate(`(()=>{const overlay=window.__agyUsageGaugeOverlay;const state=overlay?.heartbeat();if(state?.open&&state.revision===${state.revision})overlay.update(${JSON.stringify(payload)});})()`);
-            connection.revision = state.revision;
-            connection.lastRefresh = Date.now();
+          if (state.open === true) {
+            const cached = cachedPayload ?? provider.getCachedPayload();
+            const nowMs = Date.now();
+            const pendingKey = pendingResetSignature(cached, nowMs);
+            if (pendingKey !== connection.resetKey) {
+              connection.resetKey = pendingKey;
+              connection.resetRetries = 0;
+            }
+            const isInitialOpen = state.revision !== connection.revision;
+            const dueForResetRetry =
+              pendingKey !== '' &&
+              connection.resetRetries < RESET_RETRY_DELAYS_MS.length &&
+              nowMs - connection.lastRefresh >= RESET_RETRY_DELAYS_MS[connection.resetRetries];
+            if (isInitialOpen || nowMs - connection.lastRefresh >= 60_000 || dueForResetRetry) {
+              if (dueForResetRetry) {
+                connection.resetRetries += 1;
+              }
+              await connection.session.evaluate(`window.__agyUsageGaugeOverlay?.update(${JSON.stringify(cached)}, {phase:"checking"})`);
+              const payload = isInitialOpen || dueForResetRetry
+                ? await provider.refreshFromLive()
+                : await provider.refreshFromLive(new Date(), { minAgeMs: DEFAULT_FRESHNESS_GUARD_MS });
+              const status = payload.refreshOutcome === 'failed'
+                ? { phase: 'error', detail: 'No fresh quota buckets were returned.' }
+                : { phase: 'idle' };
+              await connection.session.evaluate(`(()=>{const overlay=window.__agyUsageGaugeOverlay;const state=overlay?.heartbeat();if(state?.open&&state.revision===${state.revision})overlay.update(${JSON.stringify(payload)},${JSON.stringify(status)});})()`);
+              connection.revision = state.revision;
+              connection.lastRefresh = Date.now();
+            }
           }
         } catch (error) {
           report(`View Usage overlay connection failed: ${(error as Error).message}`);
@@ -217,14 +253,23 @@ export async function startUsageOverlay(provider: HybridLiveProvider, overlayPat
       report(`View Usage overlay unavailable: ${(error as Error).message}`);
     } finally {
       busy = false;
+      if (!stopped) {
+        const delay = nextOverlayPollDelayMs({
+          hasDebugPort,
+          hasConnectedSession: sessions.size > 0,
+          isOpen: anyOpen,
+        });
+        timer = setTimeout(() => { void tick(); }, delay);
+        timer.unref();
+      }
     }
   };
+  let timer: NodeJS.Timeout | null = null;
   void tick();
-  const timer = setInterval(() => { void tick(); }, 2000);
-  timer.unref();
   return () => {
     stopped = true;
-    clearInterval(timer);
+    if (timer) clearTimeout(timer);
+    timer = null;
     for (const connection of sessions.values()) {
       void connection.session.evaluate('window.__agyUsageGaugeOverlay?.dispose()').catch(() => {}).finally(() => connection.session.close());
     }

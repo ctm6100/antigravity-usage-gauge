@@ -184,15 +184,20 @@ async function main(): Promise<void> {
     {
       title: 'Get Usage State',
       description: 'Get quota state.',
-      inputSchema: { refresh: z.boolean().optional() },
+      inputSchema: {
+        refresh: z.boolean().optional(),
+        minAgeMs: z.number().int().min(0).max(600_000).optional(),
+      },
       _meta: {
         ui: {
           visibility: ['app'],
         },
       },
     },
-    async ({ refresh }) => {
-      const payload = refresh === false ? provider.getCachedPayload() : await provider.refreshFromLive();
+    async ({ refresh, minAgeMs }) => {
+      const payload = refresh === false
+        ? provider.getCachedPayload()
+        : await provider.refreshFromLive(new Date(), minAgeMs ? { minAgeMs } : undefined);
       return {
         content: [
           {

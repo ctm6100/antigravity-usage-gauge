@@ -10,6 +10,14 @@ async function main(): Promise<void> {
   const jsonOutput = argv.includes('--json');
   const cachedOnly = argv.includes('--cached');
   const saveConfigArg = argv.find((arg) => arg.startsWith('--save-config='));
+  const minAgeArg = argv.find((arg) => arg.startsWith('--min-age-ms='));
+  let minAgeMs = 0;
+  if (minAgeArg) {
+    const parsed = Number(minAgeArg.slice('--min-age-ms='.length));
+    if (Number.isFinite(parsed) && parsed > 0) {
+      minAgeMs = Math.floor(parsed);
+    }
+  }
   const source = resolveQuotaSource();
   const dataDir = resolveDataDir(argv);
   const provider = new HybridLiveProvider(new UsageStore(dataDir), { source });
@@ -31,7 +39,9 @@ async function main(): Promise<void> {
     return;
   }
 
-  const payload = cachedOnly ? provider.getCachedPayload() : await provider.refreshFromLive();
+  const payload = cachedOnly
+    ? provider.getCachedPayload()
+    : await provider.refreshFromLive(new Date(), minAgeMs > 0 ? { minAgeMs } : undefined);
   if (jsonOutput) {
     process.stdout.write(`${JSON.stringify(payload)}\n`);
     return;

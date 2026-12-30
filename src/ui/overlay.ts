@@ -3,12 +3,14 @@ import { updateTimelineClock } from '../core/pacing';
 import { renderContextCard } from './context-card';
 import { tickNanoBananaAgeElements } from './nano-banana-row';
 import { formatFiveHourCountdown, renderDedicatedPool, renderPoolCard } from './pool-cards';
+import { RefreshStatus } from './refresh-status';
+import { pendingResetSignature } from '../core/poll-scheduler';
 
 declare const __GAUGE_OVERLAY_CSS__: string;
 
 interface Overlay {
   heartbeat(): { open: boolean; revision: number };
-  update(payload: StructuredGaugePayload): void;
+  update(payload: StructuredGaugePayload, status?: { phase?: 'idle' | 'checking' | 'error'; detail?: string }): void;
   dispose(): void;
 }
 
@@ -30,6 +32,17 @@ if (!window.__agyUsageGaugeOverlay) {
   let revision = 0;
   let lastHeartbeat = Date.now();
   let clickSequence = 0;
+  const freshness = new RefreshStatus();
+  let lifecycle: { phase?: 'idle' | 'checking' | 'error'; detail?: string } = {};
+  let statusLine: HTMLElement | null = null;
+  let renderedResetKey = '';
+
+  const renderStatus = () => {
+    if (!statusLine) return;
+    statusLine.textContent = lifecycle.phase === 'checking' ? 'Checking quota…' :
+      lifecycle.phase === 'error' ? "Couldn't update · showing saved quota" : freshness.text(visiblePayload);
+    statusLine.title = [freshness.detail(visiblePayload), lifecycle.detail].filter(Boolean).join('\n');
+  };
 
   const close = () => {
     host?.remove();
@@ -37,6 +50,7 @@ if (!window.__agyUsageGaugeOverlay) {
     content = null;
     visiblePayload = null;
     anchor = null;
+    statusLine = null;
   };
 
   const position = () => {
@@ -80,6 +94,9 @@ if (!window.__agyUsageGaugeOverlay) {
     const heading = document.createElement('div');
     heading.className = 'overlay-heading';
     heading.textContent = 'Usage Gauge';
+    statusLine = document.createElement('span');
+    statusLine.className = 'overlay-freshness';
+    heading.append(statusLine);
     const closeButton = document.createElement('button');
     closeButton.type = 'button';
     closeButton.className = 'overlay-close';
@@ -98,6 +115,7 @@ if (!window.__agyUsageGaugeOverlay) {
       visiblePayload = latestPayload;
       render(latestPayload);
     }
+    renderStatus();
     position();
     if (modelMenu) window.requestAnimationFrame(position);
     revision += 1;
@@ -138,12 +156,14 @@ if (!window.__agyUsageGaugeOverlay) {
     if (!content) return;
     payload = updateTimelineClock(payload);
     renderedMinute = Math.floor(Date.now() / 60_000);
+    renderedResetKey = pendingResetSignature(payload, Date.now());
+    const ui = { ...freshness.ui(0, false), checkingPools: lifecycle.phase === 'checking' ? ['gemini', 'claude', ...payload.dedicatedPools.map((p) => p.id)] : [] };
     const mode = modeOverride ?? payload.config.colorMode;
     content.innerHTML = renderContextCard(payload.context, { detailsOpen: contextDetailsOpen }) +
       (['gemini', 'claude'] as const).map((id) =>
-        renderPoolCard(id, payload.pools[id], payload.timelines[id], mode, payload),
+        renderPoolCard(id, payload.pools[id], payload.timelines[id], mode, payload, ui),
       ).join('') + payload.dedicatedPools.map((pool) =>
-        renderDedicatedPool(pool, payload, mode),
+        renderDedicatedPool(pool, payload, mode, ui),
       ).join('');
     content.querySelectorAll<HTMLButtonElement>('[data-toggle-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -159,29 +179,37 @@ if (!window.__agyUsageGaugeOverlay) {
       });
     });
     position();
+    renderStatus();
   };
 
   const countdownTimer = window.setInterval(() => {
     if (!content) return;
     const nowMs = Date.now();
+    renderStatus();
+    freshness.tick(content, visiblePayload, { ...freshness.ui(0, false),
+      checkingPools: lifecycle.phase === 'checking' ? ['gemini', 'claude', ...(visiblePayload?.dedicatedPools.map((p) => p.id) ?? [])] : [] });
     let nbExpired = false;
     content.querySelectorAll<HTMLElement>('[data-five-hour-reset]').forEach((el) => {
       const text = formatFiveHourCountdown(el.dataset.fiveHourReset, nowMs);
       const label = el.querySelector('.five-hour-timer-text');
       if (text === null) {
-        el.style.display = 'none';
-        if (el.dataset.nbReset === '1') nbExpired = true;
+        if (el.dataset.nbReset === '1') {
+          el.style.display = 'none';
+          nbExpired = true;
+        } else {
+          if (label) label.textContent = 'Reset due';
+        }
       } else if (label) label.textContent = text;
     });
     if (tickNanoBananaAgeElements(content, nowMs)) nbExpired = true;
-    if (nbExpired && visiblePayload) {
+    if (visiblePayload && (nbExpired || pendingResetSignature(visiblePayload, nowMs) !== renderedResetKey)) {
       visiblePayload = { ...visiblePayload, now: new Date(nowMs).toISOString() };
       render(visiblePayload);
     }
   }, 1_000);
 
   const timer = window.setInterval(() => {
-    if (Date.now() - lastHeartbeat > 15_000) window.__agyUsageGaugeOverlay?.dispose();
+    if (Date.now() - lastHeartbeat > 35_000) window.__agyUsageGaugeOverlay?.dispose();
     else if (visiblePayload && Math.floor(Date.now() / 60_000) !== renderedMinute) render(visiblePayload);
   }, 5_000);
   window.__agyUsageGaugeOverlay = {
@@ -190,7 +218,9 @@ if (!window.__agyUsageGaugeOverlay) {
       if (aboveModelMenu && (!anchor?.isConnected || anchor.getAttribute('aria-expanded') !== 'true')) close();
       return { open: !!host?.isConnected, revision };
     },
-    update: (payload) => {
+    update: (payload, status) => {
+      lifecycle = status ?? {};
+      if (payload.refreshOutcome) freshness.accept(visiblePayload ?? latestPayload, payload);
       latestPayload = {
         ...payload,
         source: payload.source === 'unavailable' ? 'unavailable' : 'cached',

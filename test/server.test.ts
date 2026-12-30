@@ -200,7 +200,7 @@ describe('agy-usage-gauge MCP server', () => {
         }
         static now() { return clock; }
       }
-      const window: { innerWidth: number; innerHeight: number; setInterval: (fn: () => void) => number; clearInterval: () => void; requestAnimationFrame: (fn: () => void) => number; addEventListener: () => void; removeEventListener: () => void; __agyUsageGaugeOverlay?: { heartbeat(): { open: boolean; revision: number }; update(payload: unknown): void; dispose(): void } } = {
+      const window: { innerWidth: number; innerHeight: number; setInterval: (fn: () => void) => number; clearInterval: () => void; requestAnimationFrame: (fn: () => void) => number; addEventListener: () => void; removeEventListener: () => void; __agyUsageGaugeOverlay?: { heartbeat(): { open: boolean; revision: number }; update(payload: unknown, status?: { phase?: 'idle' | 'checking' | 'error'; detail?: string }): void; dispose(): void } } = {
         innerWidth: 1200, innerHeight: 900, setInterval: (fn) => { tick = fn; return 1; }, clearInterval: () => {},
         requestAnimationFrame: (fn) => { fn(); return 1; }, addEventListener: () => {}, removeEventListener: () => {},
       };
@@ -227,7 +227,14 @@ describe('agy-usage-gauge MCP server', () => {
       assert.ok(content.innerHTML.includes('Cached'));
       assert.ok(content.innerHTML.includes('Claude & GPT'));
       overlay.update({ ...payload, source: 'partial', freshBuckets: { gemini: ['weekly'] } });
-      assert.match(content.innerHTML, /52% · Cached/);
+      assert.match(content.innerHTML, /52%<\/span>/);
+      assert.match(content.innerHTML, /class="saved-qualifier"[^>]*>Saved/);
+      overlay.update(payload, { phase: 'checking' });
+      const freshnessLine = elements.find((element) => element.className === 'overlay-freshness');
+      assert.equal(freshnessLine?.textContent, 'Checking quota…');
+      overlay.update(payload, { phase: 'error', detail: 'Network unavailable' });
+      assert.equal(freshnessLine?.textContent, "Couldn't update · showing saved quota");
+      overlay.update(payload, { phase: 'idle' });
       assert.ok(content.innerHTML.includes('<span class="tl-pill today">Now</span>'));
       assert.ok(content.innerHTML.includes('title="Now 12:00"'));
       const before = content.innerHTML.match(/class="time-tick today" style="left: ([\d.]+)%/);
@@ -235,7 +242,7 @@ describe('agy-usage-gauge MCP server', () => {
       overlay.heartbeat();
       tick();
       assert.ok(content.innerHTML.includes('title="Now 12:01"'));
-      assert.match(content.innerHTML, /52% · Cached/);
+      assert.match(content.innerHTML, /52%<\/span>/);
       const after = content.innerHTML.match(/class="time-tick today" style="left: ([\d.]+)%/);
       assert.ok(before && after && Number(after[1]) > Number(before[1]));
       const host = elements.find((element) => element.style.top !== undefined);
@@ -256,6 +263,12 @@ describe('agy-usage-gauge MCP server', () => {
       model.attrs['aria-expanded'] = 'false';
       listeners.get('click')?.({ composedPath: () => [model] });
       assert.equal(overlay.heartbeat().open, false);
+      clock += 34_000;
+      tick();
+      assert.ok(window.__agyUsageGaugeOverlay);
+      clock += 2_000;
+      tick();
+      assert.equal(window.__agyUsageGaugeOverlay, undefined);
       overlay.dispose();
       assert.equal(listeners.size, 0);
     });

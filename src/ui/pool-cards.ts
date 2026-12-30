@@ -2,6 +2,7 @@ import type { QuotaWindow } from '../core/quota-buckets.js';
 import type { ColorMode, DedicatedPoolSnapshot, PoolId, PoolSnapshot, PoolTimeline, StructuredGaugePayload } from '../core/types.js';
 import { CLAUDE_ICON, GEMINI_ICON } from './icons.js';
 import { renderNanoBananaFooter } from './nano-banana-row.js';
+import { bucketView, escapeAttribute, renderBucketQualifier, renderResetStatus, type QuotaUiStatus } from './refresh-status.js';
 
 const DAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const CLOCK_SVG = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/></svg>`;
@@ -23,12 +24,22 @@ function formatReservePct(n: number): string {
   return Number(n.toFixed(1)).toString();
 }
 
-function renderFiveHourTimer(resetAt: string | undefined): string {
-  const countdown = formatFiveHourCountdown(resetAt);
-  if (!countdown || !resetAt) {
+function renderFiveHourTimer(resetAt: string | undefined, nowMs = Date.now()): string {
+  if (!resetAt) {
     return `<span class="five-hour-timer is-empty">${CLOCK_SVG}<span>—</span></span>`;
   }
-  return `<span class="five-hour-timer" data-five-hour-reset="${resetAt}" title="5h limit resets in ${countdown}">${CLOCK_SVG}<span class="five-hour-timer-text">${countdown}</span></span>`;
+  const targetMs = Date.parse(resetAt);
+  if (!Number.isFinite(targetMs)) {
+    return `<span class="five-hour-timer is-empty">${CLOCK_SVG}<span>—</span></span>`;
+  }
+  if (targetMs <= nowMs) {
+    return '';
+  }
+  const countdown = formatFiveHourCountdown(resetAt, nowMs);
+  if (!countdown) {
+    return `<span class="five-hour-timer is-empty">${CLOCK_SVG}<span>—</span></span>`;
+  }
+  return `<span class="five-hour-timer" data-five-hour-reset="${escapeAttribute(new Date(targetMs).toISOString())}" title="5h limit resets in ${countdown}">${CLOCK_SVG}<span class="five-hour-timer-text">${countdown}</span></span>`;
 }
 type QuotaStatus = Pick<StructuredGaugePayload, 'now' | 'source' | 'poolSources' | 'freshBuckets' | 'nanoBanana'> & {
   config?: Partial<Pick<StructuredGaugePayload['config'], 'reservePct' | 'fiveHourReservePct' | 'showNanoBanana'>>;
@@ -38,24 +49,23 @@ function bucketStatus(pool: PoolSnapshot | DedicatedPoolSnapshot, window: QuotaW
   const weekly = window === 'weekly';
   const value = weekly ? pool.weeklyLeft : pool.fiveHourLeft;
   if (value === null) return { label: 'Unavailable', time: '', expired: false };
-  const reset = weekly ? pool.resetAt : pool.fiveHourResetAt;
-  const expired = Boolean(reset && Date.parse(reset) <= Date.parse(payload.now));
+  const { expired, age } = bucketView(pool, window, payload);
   const sharedSource = pool.id === 'gemini' || pool.id === 'claude' ? payload.poolSources?.[pool.id] : payload.source;
   const live = !expired && (payload.freshBuckets?.[pool.id]?.includes(window) ??
     (!pool.bucketCapturedAt && sharedSource === 'live'));
-  const capture = pool.bucketCapturedAt?.[window] ?? pool.capturedAt;
-  const time = capture ? ` · ${new Date(capture).toLocaleString()}` : '';
+  const time = ` · ${age}`;
   return { label: live ? 'Live' : 'Cached', time, expired };
 }
 
-export function renderPoolCard(id: PoolId, pool: PoolSnapshot, timeline: PoolTimeline | null, colorMode: ColorMode, payload: QuotaStatus): string {
+export function renderPoolCard(id: PoolId, pool: PoolSnapshot, timeline: PoolTimeline | null, colorMode: ColorMode, payload: QuotaStatus, ui: QuotaUiStatus = {}): string {
   const isUsed = colorMode === 'used';
+  const nowMs = Date.parse(payload.now) || Date.now();
   const icon = id === 'gemini' ? GEMINI_ICON : CLAUDE_ICON;
   const displayName = id === 'gemini' ? 'Gemini' : 'Claude & GPT';
   const weekly = bucketStatus(pool, 'weekly', payload);
   const fiveHour = bucketStatus(pool, 'fiveHour', payload);
   const hasTimeline = Boolean(timeline && pool.weeklyLeft !== null && !weekly.expired);
-  const hasWeeklyPct = pool.weeklyLeft !== null && !weekly.expired;
+  const hasWeeklyPct = pool.weeklyLeft !== null;
   const weeklyLeft = pool.weeklyLeft === null ? 0 : Math.max(0, Math.min(100, Math.round(pool.weeklyLeft)));
   const weeklyPct = isUsed ? 100 - weeklyLeft : weeklyLeft;
   const weeklyCritical = hasWeeklyPct && weeklyLeft < 10;
@@ -265,7 +275,7 @@ export function renderPoolCard(id: PoolId, pool: PoolSnapshot, timeline: PoolTim
         ${weeklyReserveHtml}
       `;
 
-    const statusText = weeklyLeft >= 100 ? 'Ready · starts on first use' : 'Reset time unavailable';
+    const statusText = weekly.expired ? 'Before reset' : weeklyLeft >= 100 ? 'Ready · starts on first use' : 'Reset time unavailable';
     const badgeClass = weeklyLeft >= 100 ? 'positive' : 'negative';
     const badgeText = weeklyLeft >= 100 ? 'Full' : weekly.label;
     const reserveBadgeHtml = reservePct > 0
@@ -287,7 +297,7 @@ export function renderPoolCard(id: PoolId, pool: PoolSnapshot, timeline: PoolTim
       </div>
     `;
   } else {
-    const statusText = weekly.expired ? 'Reset passed · Refresh to sync' : 'Weekly quota unavailable';
+    const statusText = 'Weekly quota unavailable';
     weeklyInnerHtml = `
       <div class="weekly-inner-card">
         <div class="week-bar-wrap">
@@ -302,7 +312,7 @@ export function renderPoolCard(id: PoolId, pool: PoolSnapshot, timeline: PoolTim
   }
 
   return `
-    <article class="pool-card">
+    <article class="pool-card${weekly.expired ? ' is-reset-due' : ''}">
       <div class="pool-header">
         <div class="pool-identity">
           <div class="avatar-ring ${id}">
@@ -318,25 +328,29 @@ export function renderPoolCard(id: PoolId, pool: PoolSnapshot, timeline: PoolTim
                   ? `<div class="five-hour-track is-exhausted"></div>
                      <span class="five-hour-pct is-muted">—</span>
                      <span class="five-hour-timer is-empty">${CLOCK_SVG}<span>—</span></span>`
-                  : `<div class="five-hour-track">${fiveHourBarsHtml}</div>
-                     <span class="five-hour-pct${fiveHourCritical ? ' is-critical' : ''}" title="${fiveHour.label}${fiveHour.time}">${fiveHourPct}%${fiveHour.label === 'Cached' ? ' · Cached' : ''}</span>
-                     ${renderFiveHourTimer(fiveHourLeft >= 100 ? undefined : pool.fiveHourResetAt)}`}
+                  : `<div class="five-hour-track${fiveHour.expired ? ' is-reset-due' : ''}">${fiveHourBarsHtml}</div>
+                     <span class="five-hour-pct${fiveHourCritical ? ' is-critical' : ''}" title="${escapeAttribute(fiveHour.label + fiveHour.time)}">${fiveHourPct}%</span>
+                     ${renderBucketQualifier(pool, 'fiveHour', payload, ui, colorMode)}
+                     ${renderFiveHourTimer(fiveHourLeft >= 100 || fiveHour.expired ? undefined : pool.fiveHourResetAt, nowMs)}
+                     ${renderResetStatus(pool, 'fiveHour', payload, ui)}`}
             </div>
           </div>
         </div>
         <button type="button" class="pool-weekly-stat" data-toggle-mode title="Click to toggle Remain / Used" aria-label="Click to toggle Remain / Used">
           <span class="weekly-pct-num${weeklyCritical ? ' is-critical' : ''}">${pool.weeklyLeft === null ? '—' : `${weeklyPct}%`}</span>
           <span class="weekly-pct-unit">${pool.weeklyLeft === null ? 'n/a' : (isUsed ? 'used' : 'left')}</span>
+          ${renderBucketQualifier(pool, 'weekly', payload, ui, colorMode)}
         </button>
       </div>
 
       ${weeklyInnerHtml}
+      ${renderResetStatus(pool, 'weekly', payload, ui)}
       ${id === 'gemini' && payload.config?.showNanoBanana !== false ? renderNanoBananaFooter(payload.nanoBanana, Date.parse(payload.now) || Date.now()) : ''}
     </article>
   `;
 }
 
-export function renderDedicatedPool(pool: DedicatedPoolSnapshot, payload: QuotaStatus, colorMode: ColorMode): string {
+export function renderDedicatedPool(pool: DedicatedPoolSnapshot, payload: QuotaStatus, colorMode: ColorMode, ui: QuotaUiStatus = {}): string {
   const name = pool.id === 'argon' ? 'Gemini Argon' : 'Gemini Carbon';
   const format = (value: number | null) => value === null ? 'unavailable' :
     `${Math.round((colorMode === 'used' ? 100 - value : value) * 10) / 10}% ${colorMode === 'used' ? 'used' : 'left'}`;
@@ -347,7 +361,7 @@ export function renderDedicatedPool(pool: DedicatedPoolSnapshot, payload: QuotaS
   const reset = pool.resetAt && Number.isFinite(Date.parse(pool.resetAt))
     ? ` · ${weeklyStatus.expired ? 'Reset passed' : 'Resets'} ${new Date(pool.resetAt).toLocaleString()}` : '';
   return `<article class="pool-card"><div class="pool-name">${name}</div>
-    <div>Weekly ${weekly}${reset}${pool.weeklyLeft === null ? '' : ` · ${weeklyStatus.label}${weeklyStatus.time}`}</div>
-    <div>5h ${fiveHour}${pool.fiveHourLeft === null ? '' : ` · ${fiveHourStatus.label}${fiveHourStatus.time}`}</div></article>`;
+    <div>Weekly ${weekly}${reset}${renderBucketQualifier(pool, 'weekly', payload, ui, colorMode)}${renderResetStatus(pool, 'weekly', payload, ui)}</div>
+    <div>5h ${fiveHour}${renderBucketQualifier(pool, 'fiveHour', payload, ui, colorMode)}${renderResetStatus(pool, 'fiveHour', payload, ui)}</div></article>`;
 }
 

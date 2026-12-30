@@ -9,6 +9,7 @@ import {
 import { DEFAULT_CONFIG } from '../src/core/store.js';
 import type { UsageConfig } from '../src/core/types.js';
 import { renderPoolCard } from '../src/ui/pool-cards.js';
+import { RefreshStatus, bucketView } from '../src/ui/refresh-status.js';
 
 describe('createSnapshotFromCountdown', () => {
   it('creates a snapshot with resetAt offset by days and hours', () => {
@@ -646,5 +647,155 @@ describe('computePoolTimeline', () => {
     assert.ok(html.includes('class="reserve-badge"'));
     assert.ok(html.includes('>10/10%</span>'));
     assert.ok(html.includes('Full'));
+  });
+
+  it('renders request-bound reset states and keeps saved pre-reset values muted', () => {
+    const now = new Date('2026-12-30T14:00:00.000Z');
+    const status = {
+      now: now.toISOString(),
+      source: 'live' as const,
+      poolSources: { gemini: 'live' as const, claude: 'live' as const },
+    };
+    const basePool = {
+      id: 'gemini' as const,
+      name: 'Gemini',
+      weeklyLeft: 65,
+      resetAt: new Date(now.getTime() + 5 * 86_400_000).toISOString(),
+      fiveHourLeft: 3,
+      capturedAt: new Date(now.getTime() - 60_000).toISOString(),
+    };
+
+    // The clock alone never claims a request is running.
+    const syncingHtml = renderPoolCard(
+      'gemini',
+      { ...basePool, fiveHourResetAt: new Date(now.getTime() - 10_000).toISOString() },
+      null,
+      'used',
+      status,
+    );
+    assert.ok(syncingHtml.includes('Reset due · awaiting confirmation'));
+    assert.ok(syncingHtml.includes('Before reset'));
+    assert.ok(syncingHtml.includes('Saved'));
+    assert.ok(syncingHtml.includes('five-hour-track is-reset-due'));
+    assert.ok(!syncingHtml.includes('Checking reset…'));
+    assert.ok(!syncingHtml.includes('data-five-hour-reset='));
+
+    // Expiry of the former sync window must not remove the status.
+    const staleHtml = renderPoolCard(
+      'gemini',
+      { ...basePool, fiveHourResetAt: new Date(now.getTime() - 5 * 60_000).toISOString(),
+        capturedAt: new Date(now.getTime() - 6 * 60_000).toISOString() },
+      null,
+      'used',
+      status,
+      { resetRetryCount: 2, retryAtMs: now.getTime() + 5_000 },
+    );
+    assert.ok(staleHtml.includes('Not confirmed · retrying in 5s'));
+    assert.ok(staleHtml.includes('Before reset'));
+    assert.ok(!staleHtml.includes('data-five-hour-reset='));
+
+    // Passed 10s ago but already 100% left -> —
+    const fullHtml = renderPoolCard(
+      'gemini',
+      { ...basePool, fiveHourLeft: 100, fiveHourResetAt: new Date(now.getTime() - 10_000).toISOString() },
+      null,
+      'used',
+      status,
+    );
+    assert.ok(fullHtml.includes('five-hour-timer is-empty'));
+    assert.ok(fullHtml.includes('>—</span>'));
+    assert.ok(!fullHtml.includes('Syncing…'));
+    const due = { ...basePool, fiveHourResetAt: new Date(now.getTime() - 10_000).toISOString() };
+    const checking = renderPoolCard('gemini', due, null, 'used', status, { checkingPools: ['gemini'] });
+    assert.ok(checking.includes('Checking reset…'));
+    const otherPool = renderPoolCard('gemini', due, null, 'used', status, { checkingPools: ['claude'] });
+    assert.ok(!otherPool.includes('Checking reset…'));
+    const exhausted = renderPoolCard('gemini', due, null, 'used', status, { resetRetryCount: 4, interactive: true });
+    assert.ok(exhausted.includes('Reset unconfirmed · check now'));
+    assert.match(exhausted, /data-retry-now>Check now/);
+    const restored = renderPoolCard('gemini', { ...due, fiveHourLeft: 100 }, null, 'used', status, {
+      restored: new Map([['gemini:fiveHour', now.getTime() + 4_000]]),
+    });
+    assert.ok(restored.includes('Quota restored'));
+    assert.ok(!restored.includes('Before reset'));
+  });
+
+  it('canonicalizes Date.parse comment syntax before placing reset time in an HTML attribute', () => {
+    const now = new Date('2026-12-30T10:00:00Z');
+    const malicious = 'Wed, 30 Dec 2026 12:00:00 GMT ("><img src=x onerror=alert(1)>)';
+    assert.ok(Number.isFinite(Date.parse(malicious)));
+    const html = renderPoolCard('gemini', {
+      id: 'gemini', name: 'Gemini', weeklyLeft: 80, resetAt: null, fiveHourLeft: 40,
+      fiveHourResetAt: malicious, capturedAt: now.toISOString(),
+    }, null, 'remaining', { now: now.toISOString() });
+    assert.ok(html.includes(`data-five-hour-reset="${new Date(Date.parse(malicious)).toISOString()}"`));
+    assert.ok(!html.includes('onerror'));
+  });
+
+  it('tracks confirmed captures, unchanged checks, partial/failure states, slow acknowledgement and exact retry deadlines', (t) => {
+    let nowMs = Date.parse('2026-12-30T10:00:00Z');
+    t.mock.method(Date, 'now', () => nowMs);
+    const pool = {
+      id: 'gemini' as const, name: 'Gemini', weeklyLeft: 80, resetAt: null, fiveHourLeft: 40,
+      capturedAt: new Date(nowMs - 30_000).toISOString(),
+    };
+    const payload = computeStructuredPayload({
+      config: DEFAULT_CONFIG, pools: { gemini: pool, claude: { ...pool, id: 'claude' } },
+    }, [], new Date(nowMs));
+    const ux = new RefreshStatus();
+    assert.equal(ux.text(payload), 'Updated 30s ago');
+    ux.begin(payload, false);
+    ux.acknowledge();
+    assert.equal(ux.text(payload), 'Checking quota…');
+    nowMs += 1_201;
+    assert.equal(ux.text(payload), 'Taking longer than usual…');
+    ux.accept(payload, { ...payload, refreshOutcome: 'fresh-skip' });
+    ux.finish();
+    assert.equal(ux.text(payload), 'Checked · no change');
+    nowMs += 3_001;
+    assert.equal(ux.text(payload), 'Updated 34s ago');
+    ux.accept(payload, { ...payload, refreshOutcome: 'partial' });
+    assert.equal(ux.text(payload), 'Some limits not updated');
+    ux.fail(new Error('Network unavailable'));
+    ux.schedule(5_000, 'error', nowMs);
+    assert.equal(ux.text(payload), "Couldn't update · retrying in 5s");
+    nowMs += 1_001;
+    assert.equal(ux.text(payload), "Couldn't update · retrying in 4s");
+    assert.equal(ux.schedule(5_000, 'error', nowMs), 3_999);
+    nowMs += 4_000;
+    assert.equal(ux.text(payload), "Couldn't update · retrying in 0s");
+    ux.nextCheckAtMs = 0;
+    ux.schedule(60_000, 'normal', nowMs);
+    assert.equal(ux.text(payload), "Couldn't update · showing saved quota");
+    assert.ok(ux.render(payload).includes('Retry now'));
+    assert.ok(ux.detail(payload).includes('Network unavailable'));
+    assert.equal(ux.text({ ...payload, pools: {
+      gemini: { ...pool, capturedAt: new Date(nowMs + 60_000).toISOString() },
+      claude: { ...pool, id: 'claude', capturedAt: '' },
+    } }), "Couldn't update · showing saved quota");
+  });
+
+  it('confirms rollovers and same-window deltas only from updated buckets', (t) => {
+    const nowMs = Date.parse('2026-12-30T10:00:00Z');
+    t.mock.method(Date, 'now', () => nowMs);
+    const pool = {
+      id: 'gemini' as const, name: 'Gemini', weeklyLeft: 80, resetAt: null, fiveHourLeft: 40,
+      fiveHourResetAt: new Date(nowMs - 2_000).toISOString(),
+      capturedAt: new Date(nowMs - 30_000).toISOString(),
+    };
+    const previous = computeStructuredPayload({
+      config: DEFAULT_CONFIG, pools: { gemini: pool, claude: { ...pool, id: 'claude' } },
+    }, [], new Date(nowMs));
+    const next = { ...previous, refreshOutcome: 'partial' as const, freshBuckets: { gemini: ['weekly', 'fiveHour'] as Array<'weekly' | 'fiveHour'> },
+      pools: { ...previous.pools, gemini: { ...pool, weeklyLeft: 76, fiveHourLeft: 100,
+        fiveHourResetAt: new Date(nowMs + 3_600_000).toISOString(), capturedAt: new Date(nowMs).toISOString() } } };
+    const ux = new RefreshStatus();
+    ux.accept(previous, next);
+    const html = renderPoolCard('gemini', next.pools.gemini, null, 'used', next, ux.ui(0));
+    assert.ok(html.includes('Quota restored'));
+    assert.ok(html.includes('+4% used'));
+    assert.equal(bucketView(next.pools.gemini, 'fiveHour', next).expired, false);
+    ux.accept(next, { ...next, freshBuckets: {}, pools: { ...next.pools, gemini: { ...next.pools.gemini, weeklyLeft: 10 } } });
+    assert.equal(ux.deltas.get('gemini:weekly')?.left, -4);
   });
 });

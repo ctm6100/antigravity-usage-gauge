@@ -1482,7 +1482,7 @@ test('HybridLiveProvider wires nano-banana-state.json persistence, active appDat
                   bucketId: 'gemini-weekly',
                   window: 'weekly',
                   remainingFraction: 0.7,
-                  resetTime: '2026-12-30T00:00:00Z',
+                  resetTime: new Date(now.getTime() + 5 * 86_400_000).toISOString(),
                 },
               ],
             },
